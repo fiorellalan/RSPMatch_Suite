@@ -1,0 +1,75 @@
+{
+  "_comment": "Config for first_test / ChaoEtAl2020Asc (Ch2020Asc)",
+  "SUFFIX": "_first_test_Ch2020Asc",
+  "NUM_FILES": 10,
+  "NUM_RUNS": 4,
+  "TARGET_FILE": "target_first_test_Ch2020Asc.tgt",
+  "RUN_CONFIG": {
+    "1": {
+      "iterations": 20,
+      "scale_factor": 1,
+      "tolerance_default": 0.05,
+      "tolerance_f001": 0.15,
+      "scale_flag": "2  0.",
+      "freq_match": "1.0  33.",
+      "use_target": true
+    },
+    "2": {
+      "iterations": 20,
+      "scale_factor": 1,
+      "tolerance_default": 0.05,
+      "scale_flag": "0  0.",
+      "freq_match": "0.5  33.",
+      "use_target": true
+    },
+    "3": {
+      "iterations": 30,
+      "scale_factor": 1,
+      "tolerance_default": 0.05,
+      "scale_flag": "0  0.",
+      "freq_match": "0.1  33.",
+      "use_target": true
+    },
+    "4": {
+      "iterations": 40,
+      "scale_factor": 1,
+      "tolerance_default": 0.05,
+      "scale_flag": "0  0.",
+      "freq_match": "0.25  33.",
+      "use_target": true
+    }
+  },
+  "FIXED_HEADER": {
+    "convergence_damping": 1.0,
+    "model": 7,
+    "alpha_model": "1.25 0.25 1.0 4.0",
+    "interpolate": 1,
+    "min_eigenvalue": "1.0e-04",
+    "group_size": 30,
+    "max_freq": 50.0,
+    "fband": "0.0 0.0 4",
+    "mod_pga": 0,
+    "randomize": "0  0.0",
+    "baseline": 0
+  },
+  "SCENARIO": {
+    "events": {
+      "first_test": {
+        "Epi": 10,
+        "depth": 12,
+        "mag": 5.6,
+        "depthBT": 10,
+        "magBT": 5.6,
+        "GMPElist": [
+          "ChaoEtAl2020Asc"
+        ],
+        "GMPE_CODE": "Ch2020Asc"
+      }
+    },
+    "Vs30": 980,
+    "rake": 0,
+    "dip": 90,
+    "Rx": -1,
+    "Ry0": 0
+  }
+}
