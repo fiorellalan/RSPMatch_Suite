@@ -1,0 +1,6 @@
+tier,mag_min,mag_max,depth_min,depth_max,epi_min,epi_max,vs30_min,vs30_max,hyp_tol_km,scenario_Rhyp_km,raw_records,filtered_records,status
+Initial search,5.1,6.1,7.0,22.0,0,32.0,780.0,1180.0,10,15.6,1,1,⚠ Broadening
+Tier 1: Vs30 widened (±500 m/s),5.1,6.1,7.0,22.0,0,32.0,480.0,1480.0,10,15.6,6,4,⚠ Broadening
+Tier 2: Vs30 filter removed,5.1,6.1,7.0,22.0,0,32.0,,,10,15.6,25,13,⚠ Broadening
+Tier 3: Hyp-distance expanded (±20 km),5.1,6.1,7.0,22.0,0,42.0,,,20,15.6,45,26,⚠ Broadening
+"Tier 4: Magnitude expanded (±1.0), hyp max (±30 km)",4.6,6.6,7.0,22.0,0,52.0,,,30,15.6,370,307,✅ Enough
