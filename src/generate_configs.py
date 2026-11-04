@@ -78,9 +78,9 @@ RUN_CONFIG = {
 }
 
 SCENARIO_BASE = {
-    "Vs30": 980,
-    "rake": 0,
-    "dip": 90,
+    "Vs30": 1000,
+    "rake": 90,
+    "dip": 30,
     "Rx": -1,
     "Ry0": 0,
 }

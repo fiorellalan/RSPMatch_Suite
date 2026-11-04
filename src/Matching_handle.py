@@ -4,7 +4,7 @@ Matching_handle.py
 Master workflow manager for spectral matching with rspm09.
 
 Usage:
-  python Matching_handle.py <config.json> [option]
+  python Matching_handle.py <config.json> [option] [-n N | --num-files N]
   python Matching_handle.py --help
 
 Options:
@@ -14,6 +14,12 @@ Options:
   visualize  Launch Visualize.py for all Input_FXXX batch files
   all        Generate SMS + batch, then run rspm09 + visualize per file
   help       Show this help message
+
+Global option:
+  -n N, --num-files N
+             Process only the first N accelerograms (F001…FN), overriding
+             NUM_FILES of the config for every step (runfile, batch, rspm,
+             visualize, all).
 
 Each RUN applies spectral matching with different parameters (iterations,
 scale factor, tolerance, frequency range). Files are written into Input_SMS/
@@ -52,6 +58,9 @@ parser.add_argument("config", nargs="?",
 parser.add_argument("option", nargs="?", default="runfile",
                     choices=["runfile", "batch", "rspm", "visualize", "all", "help"],
                     help="Workflow step to execute (default: runfile)")
+parser.add_argument("-n", "--num-files", type=int, default=None, metavar="N",
+                    help="Number of accelerograms to process (overrides "
+                         "NUM_FILES of the config)")
 
 args = parser.parse_args()
 
@@ -98,6 +107,15 @@ def load_config(path: str = CONFIG_FILE) -> dict:
 # Load configuration
 CONFIG = load_config()
 NUM_FILES = CONFIG["NUM_FILES"]
+
+# Command line override: -n N / --num-files N
+if args.num_files is not None:
+    if args.num_files < 1:
+        print("❌ Error: --num-files must be a positive integer.")
+        sys.exit(1)
+    print(f"ℹ NUM_FILES = {args.num_files} (command line; config value is "
+          f"{CONFIG['NUM_FILES']})")
+    NUM_FILES = args.num_files
 
 # Derive input/output directories from the suffix (inside BASE_DIR)
 SUFFIX = CONFIG["SUFFIX"]
@@ -241,8 +259,8 @@ def run_rspm09():
     """
     _script_dir = os.path.dirname(os.path.abspath(__file__))
     _root_dir = os.path.dirname(_script_dir)
-    # rspm09 lives in the Exemple/ subdirectory
-    rspm = os.path.join(_root_dir, "Exemple", "rspm09")
+    # rspm09 lives in the src/ subdirectory
+    rspm = os.path.join(_root_dir, "src", "rspm09")
     if not os.path.exists(rspm):
         # fallback: check CWD
         rspm = "./rspm09"
@@ -312,8 +330,8 @@ def run_rspm09_and_visualize():
     """
     _script_dir = os.path.dirname(os.path.abspath(__file__))
     _root_dir = os.path.dirname(_script_dir)
-    # rspm09 lives in the Exemple/ subdirectory
-    rspm = os.path.join(_root_dir, "Exemple", "rspm09")
+    # rspm09 lives in the src/ subdirectory
+    rspm = os.path.join(_root_dir, "src", "rspm09")
     visualize = os.path.join(_script_dir, "Visualize.py")
     _py = os.path.join(_root_dir, ".venv/bin/python")
     if not os.path.exists(_py):
