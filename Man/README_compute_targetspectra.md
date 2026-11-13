@@ -10,10 +10,10 @@ RSPMatch-compatible `.tgt` format for use by `download_seeds.py`.
 
 ```bash
 # From the Exemple/ directory:
-python ../src/NotYet/compute_targetspectra.py configs/config_first_test_Ak2014.json
+python ../src/compute_targetspectra.py configs/config_first_test_Ak2014.json
 
 # With interactive figure display (doesn't close automatically):
-python ../src/NotYet/compute_targetspectra.py --show configs/config_first_test_Ak2014.json
+python ../src/compute_targetspectra.py --show configs/config_first_test_Ak2014.json
 ```
 
 **Requirements:**
@@ -299,7 +299,7 @@ Exemple/
 | [OpenQuake Engine](https://github.com/gem/oq-engine) | **Yes** | GMPE computation via `openquake.hazardlib.gsim` and `openquake.hazardlib.imt`. Provides the GMPE implementations (AkkarEtAlRhyp2014, BergeThierryEtAl2003Ms, etc.) and the site/rupture/distance context classes. The script runs inside the OQ Python environment (`~/openquake/bin/python`). | `pip install openquake` or [github.com/gem/oq-engine](https://github.com/gem/oq-engine) |
 | `numpy` | **Yes** | Array operations, log-spaced grids, interpolation | `pip install numpy` |
 | `matplotlib` | **Yes** | PDF figure output (spectra comparison plot) | `pip install matplotlib` |
-| `gmpe.py` (local) | **Yes** | `gmmtools` class with `computegmpe()`, `compute_batch()`, `_get_gmpe_native_periods()`. Located at `src/NotYet/gmpe.py`. | Part of the repository |
+| `gmpe.py` (local) | **Yes** | `gmmtools` class with `computegmpe()`, `compute_batch()`, `_get_gmpe_native_periods()`. Located at `src/gmpe.py`. | Part of the repository |
 
 ---
 

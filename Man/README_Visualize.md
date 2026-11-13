@@ -13,7 +13,7 @@ time‑frequency transforms.
 python ../src/Matching_handle.py config_first_test_Ak2014.json visualize
 
 # Direct invocation:
-python3 ../src/NotYet/Visualize.py Input_F001 _first_test_Ak2014
+python3 ../src/Visualize.py Input_F001 _first_test_Ak2014
 ```
 
 **Arguments:**

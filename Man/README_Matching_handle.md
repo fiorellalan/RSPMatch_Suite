@@ -259,5 +259,5 @@ Exemple/
 | Component | Purpose | Location |
 |-----------|---------|----------|
 | `rspm09` | Fortran spectral‑matching executable ([RSPMatch21](https://github.com/abrahamson/RSPMatch21)) | `Exemple/rspm09` |
-| `Visualize.py` | PDF visualisation of matching results | [`src/NotYet/Visualize.py`](./README_Visualize.md) |
+| `Visualize.py` | PDF visualisation of matching results | [`src/Visualize.py`](./README_Visualize.md) |
 | Config JSON | Scenario parameters, RUN config, file paths | `Exemple/configs/*.json` |

@@ -190,7 +190,7 @@ Criteria tested:
 | `numpy` | Array operations, FFT | `pip install numpy` |
 | `scipy` | Welch PSD, cumulative integration | `pip install scipy` |
 | `matplotlib` | PDF figure output (IM panels, comparison plots) | `pip install matplotlib` |
-| `plot_par` (local) | Helper plotting functions (`plot_wave`, `add_im`, `int_surf`, `ccmap`) | `src/NotYet/plot_par.py` |
+| `plot_par` (local) | Helper plotting functions (`plot_wave`, `add_im`, `int_surf`, `ccmap`) | `src/plot_par.py` |
 
 ---
 

@@ -23,7 +23,6 @@ and easy to script.
 | `gmpe.py` | Library: GMPE evaluation helpers on top of OpenQuake | imported |
 | `plot_par.py` | Library: plotting helpers for spectra and IM comparisons | imported |
 | `rspm09` | RSPMatch Fortran executable | invoked by `Matching_handle.py` |
-| `NotYet/` | Legacy / experimental scripts (GMPE selection GUIs, Windows variants, older copies) | not part of the main pipeline |
 
 ---
 
@@ -323,9 +322,7 @@ Detailed documentation for each component is in the [`Man/`](./Man/) directory:
 | IM analysis | `IM_Analysis_SpectralMatched.py` | [`Man/README_IM_Analysis_SpectralMatched.md`](./Man/README_IM_Analysis_SpectralMatched.md) |
 
 Displacement ranking is documented in the script docstring and in
-[Step by Step](#6-displacement-ranking--rank_displacementpy) below. Some Man
-pages still show older paths under `src/NotYet/`; the scripts now live
-directly in `src/`.
+[Step by Step](#6-displacement-ranking--rank_displacementpy) below.
 
 ---
 
@@ -368,16 +365,7 @@ Suite_RSPMatch/
     ├── signal_analysis.py                ← waveform & IM library
     ├── gmpe.py                           ← GMPE evaluation helpers
     ├── plot_par.py                       ← plotting helpers
-    ├── rspm09                            ← RSPMatch executable
-    └── NotYet/                           ← legacy / experimental
-        ├── GMPE_selection.py
-        ├── gmpe_selection_gui*.py
-        ├── generate_configs_gui.py
-        ├── compute_target_win.py
-        ├── check_set.py
-        ├── list_gmpe_params.py
-        ├── parametri_matched_Baseline.py
-        └── … older copies of the main scripts
+    └── rspm09                            ← RSPMatch executable
 ```
 
 ---
