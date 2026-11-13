@@ -47,6 +47,9 @@ and consumed by launch.sh or rspm09 directly.
 import argparse
 import json
 import os
+import shlex
+import shutil
+import subprocess
 import sys
 
 # ---------- configuration ----------
@@ -126,6 +129,61 @@ NUM_RUNS = CONFIG["NUM_RUNS"]
 RUN_CONFIG = CONFIG["RUN_CONFIG"]
 FIXED_HEADER = CONFIG["FIXED_HEADER"]
 TARGET_FILE = CONFIG.get("TARGET_FILE", f"target{SUFFIX}.tgt")
+
+
+# ---------- interpreter resolution ----------
+_ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_REQUIRED_MODULES = "numpy, scipy, matplotlib"
+
+
+def resolve_python() -> str:
+    """Return a Python interpreter that can import numpy/scipy/matplotlib.
+
+    Visualize.py needs the scientific stack, so blindly using the repo-local
+    .venv is unsafe (it may be empty or only hold tooling).  Candidates are
+    tested in order and the first one that can import the required modules
+    is returned:
+
+        1. $GWM_PYTHON           (explicit override)
+        2. .venv/bin/python      (repo virtualenv, if it has the stack)
+        3. sys.executable        (interpreter running this script)
+        4. python3 on PATH
+    """
+    candidates = []
+    env_py = os.environ.get("GWM_PYTHON")
+    if env_py:
+        candidates.append(env_py)
+    candidates.append(os.path.join(_ROOT_DIR, ".venv", "bin", "python"))
+    candidates.append(sys.executable)
+    conda_prefix = os.environ.get("CONDA_PREFIX")
+    if conda_prefix:
+        candidates.append(os.path.join(conda_prefix, "bin", "python"))
+    candidates.append(os.path.expanduser("~/anaconda3/bin/python"))
+    candidates.append(os.path.expanduser("~/miniconda3/bin/python"))
+    candidates.append(shutil.which("python3") or "python3")
+
+    checked = []
+    for py in candidates:
+        if not py or py in checked:
+            continue
+        # Absolute/relative path candidates must exist on disk
+        if os.path.sep in py and not os.path.exists(py):
+            continue
+        checked.append(py)
+        try:
+            rc = subprocess.run(
+                [py, "-c", f"import {_REQUIRED_MODULES}"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            ).returncode
+        except OSError:
+            continue
+        if rc == 0:
+            return py
+
+    print("  ⚠ No Python with numpy/scipy/matplotlib found "
+          f"(checked: {', '.join(checked)})")
+    print("    → install them, or set GWM_PYTHON=/path/to/python")
+    return sys.executable or "python3"
 
 
 def make_header(run: int, fnum: int) -> str:
@@ -299,9 +357,7 @@ def run_visualize():
     if not os.path.exists(visualize):
         print(f"❌ Visualize.py not found at {visualize}")
         return
-    _py = os.path.join(_root_dir, ".venv/bin/python")
-    if not os.path.exists(_py):
-        _py = "python3"
+    _py = resolve_python()
 
     total = 0
     for fnum in range(1, NUM_FILES + 1):
@@ -312,7 +368,10 @@ def run_visualize():
             continue
 
         print(f"\n--- Visualizing {batch_file} (F{fnum:03d}) ---")
-        exit_code = os.system(f"{_py} {visualize} {batch_path} {SUFFIX}")
+        exit_code = os.system(
+            f"{shlex.quote(_py)} {shlex.quote(visualize)} "
+            f"{shlex.quote(batch_path)} {shlex.quote(SUFFIX)}"
+        )
         if exit_code != 0:
             print(f"  ⚠ {batch_file} finished with exit code {exit_code}")
         else:
@@ -333,9 +392,7 @@ def run_rspm09_and_visualize():
     # rspm09 lives in the src/ subdirectory
     rspm = os.path.join(_root_dir, "src", "rspm09")
     visualize = os.path.join(_script_dir, "Visualize.py")
-    _py = os.path.join(_root_dir, ".venv/bin/python")
-    if not os.path.exists(_py):
-        _py = "python3"
+    _py = resolve_python()
 
     if not os.path.exists(rspm):
         print(f"❌ rspm09 not found at '{rspm}'")
@@ -362,7 +419,10 @@ def run_rspm09_and_visualize():
             print(f"  ✓ rspm09 on {batch_file} done")
 
         print(f"\n  F{fnum:03d} — Visualize")
-        exit_code = os.system(f"{_py} {visualize} {batch_path} {SUFFIX}")
+        exit_code = os.system(
+            f"{shlex.quote(_py)} {shlex.quote(visualize)} "
+            f"{shlex.quote(batch_path)} {shlex.quote(SUFFIX)}"
+        )
         if exit_code != 0:
             print(f"  ⚠ Visualize on {batch_file} exited with code {exit_code}")
         else:

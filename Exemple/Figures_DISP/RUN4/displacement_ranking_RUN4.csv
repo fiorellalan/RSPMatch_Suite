@@ -1,0 +1,11 @@
+suffix,kind,rank,file,d_final_cm,d_max_cm,d_rms_cm,score
+_first_test_Ak2014,RUN4,1,RUN4_first_test_Ak2014_F009.acc,0.001513,0.637559,0.102948,0.001513
+_first_test_Ak2014,RUN4,2,RUN4_first_test_Ak2014_F006.acc,0.002554,0.441736,0.124564,0.002554
+_first_test_Ak2014,RUN4,3,RUN4_first_test_Ak2014_F008.acc,-0.006934,0.573913,0.074113,0.006934
+_first_test_Ak2014,RUN4,4,RUN4_first_test_Ak2014_F005.acc,-0.012256,0.537558,0.166964,0.012256
+_first_test_Ak2014,RUN4,5,RUN4_first_test_Ak2014_F001.acc,-0.023999,0.430385,0.076303,0.023999
+_first_test_Ak2014,RUN4,6,RUN4_first_test_Ak2014_F007.acc,-0.027658,0.594141,0.069708,0.027658
+_first_test_Ak2014,RUN4,7,RUN4_first_test_Ak2014_F010.acc,0.048243,0.519494,0.101571,0.048243
+_first_test_Ak2014,RUN4,8,RUN4_first_test_Ak2014_F002.acc,-0.154328,0.955472,0.263551,0.154328
+_first_test_Ak2014,RUN4,9,RUN4_first_test_Ak2014_F004.acc,-1.669687,1.669687,0.967542,1.669687
+_first_test_Ak2014,RUN4,10,RUN4_first_test_Ak2014_F003.acc,7.204314,7.204314,4.170565,7.204314

@@ -45,9 +45,16 @@ with explicit criteria at each stage:
      Tier 3 (Hyp):        mag_range=±0.5, depth=(-5,+10), hyp_tol=20km, vs30_range=None
      Tier 4 (Mag):        mag_range=±1.0, depth=(-5,+10), hyp_tol=30km, vs30_range=None
 
+   CONDITIONAL EXTREME TIER (executed ONLY under an explicit condition):
+     Tier 5 (Extreme):    mag_range=±2.0, depth=(-5,+10), hyp_tol=30km, vs30_range=None
+                          ⚠ Applied ONLY and IF ONLY the number of retrieved
+                            waveforms is lower than 10 (i.e. fewer than
+                            5 station pairs).  Otherwise it is never used.
+
    Each broadening step prints an alert so the user is aware of the relaxation.
-   If after all 5 tiers the minimum is still not met, a warning is printed
-   and the program continues with the waveforms that were found (no hard exit).
+   If after all applicable tiers the minimum is still not met, a warning is
+   printed and the program continues with the waveforms that were found
+   (no hard exit).
 
 4. RECORD SELECTION & SORTING (before download)
    --------------------------------------------
@@ -86,14 +93,18 @@ with explicit criteria at each stage:
 
    Final SCORE = max(0, 100 − MSPE)   (100 = perfect match)
 
-8. TOP-N SELECTION (final output)
-   -------------------------------
-   - Station pairs sorted by ascending amplitude-matched MSPE (shape only)
-   - .acc waveform files are amplitude-scaled by α = mean(Target)/mean(RotD50)
-     so that the average spectral level matches the target
+8. CANDIDATE CAP + TOP-N SELECTION (final output)
+   ----------------------------------------------
+   - Candidate pool capped to max_pairs station pairs CLOSEST to the
+     target in magnitude–distance space:
+         proximity = |M_pair − M_target| + |R_hyp_pair − R_hyp_target| / 50
+     with a deterministic (event, station) tie-break.
+   - Those capped pairs are then sorted by ascending amplitude-matched
+     MSPE (shape only); .acc files are amplitude-scaled by
+     α = mean(Target)/mean(RotD50) so the average level matches the target
    - Top N kept:  min(max_pairs, len(scored_pairs))
      where max_pairs = max_seeds // 2,  min_pairs = ceil(min_seeds / 2)
-   - Default: 25–50 station pairs → 50–100 waveform files
+   - Default: 25–30 station pairs → 50–60 waveform files (max_seeds = 60)
    - Saved as file{NNN}_{STATION}_{CHANNEL}.acc in Seed/{scenario}_{gmpe}/
 
 Workflow steps:
@@ -145,8 +156,10 @@ import shutil
 import ssl
 import sys
 import tempfile
-import urllib.request
+import time
+import urllib.error
 import urllib.parse
+import urllib.request
 import zipfile
 from collections import defaultdict
 from datetime import datetime
@@ -160,7 +173,7 @@ try:
     import requests
 except ImportError:
     # Fallback to urllib for download function if requests not available
-    pass
+    requests = None
 
 try:
     import pyrotd
@@ -174,7 +187,12 @@ except ImportError:
 # Constants
 # ---------------------------------------------------------------------------
 MIN_SEEDS = 50
-MAX_SEEDS = 100
+# Hard cap: 30 station pairs = 60 waveform files (HNN + HNE per pair).
+MAX_SEEDS = 60
+# Conditional extreme tier: applied ONLY when the number of retrieved
+# waveforms is lower than this threshold (i.e. fewer than 5 station pairs).
+LOW_COUNT_WAVEFORM_THRESHOLD = 10
+EXTREME_MAG_RANGE = 2.0   # magnitude widening (±) for the conditional tier
 ESM_FLATFILE_URL = "https://esm-db.eu/esmws/flatfile/1/query"
 ESM_EVENTDATA_URL = "https://esm-db.eu/esmws/eventdata/1/query"
 FREQ_MIN = 0.5   # Hz — minimum frequency for MAPE comparison
@@ -186,6 +204,13 @@ FREQ_WEIGHT_HIGH = 3.0   # multiplier for the [1, 10] Hz band
 FREQ_WEIGHT_LOW  = 1.0   # multiplier outside that band
 FREQ_BAND_LOW    = 1.0   # Hz — lower bound of important band
 FREQ_BAND_HIGH   = 10.0  # Hz — upper bound of important band
+
+# HTTP download robustness (low-risk): reuses one connection and retries only
+# transient failures.  It does NOT change which records are requested, the
+# download grouping, or any filtering/selection logic.
+DOWNLOAD_MAX_ATTEMPTS = 3          # total attempts per ESM request
+DOWNLOAD_BACKOFF_BASE = 2.0        # seconds; doubles after each failed attempt
+DOWNLOAD_RETRY_STATUS = {429, 500, 502, 503, 504}
 
 
 def frequency_weights(frequencies):
@@ -553,6 +578,86 @@ def urllib_quote(s):
     return s.replace(" ", "%20").replace(",", "%2C").replace(":", "%3A")
 
 
+# Process-wide HTTP session (connection reuse across ESM requests).
+_HTTP_SESSION = None
+
+
+def _get_http_session():
+    """Return a reused requests.Session, or None when requests is unavailable.
+
+    Reusing one Session keeps the TCP/TLS connection alive across the
+    per-station ESM calls instead of opening a new connection for every
+    request.  Certificate handling mirrors the urllib fallback (CERT_NONE).
+    """
+    global _HTTP_SESSION
+    if requests is None:
+        return None
+    if _HTTP_SESSION is None:
+        from requests.adapters import HTTPAdapter
+        session = requests.Session()
+        session.verify = False
+        adapter = HTTPAdapter(pool_connections=8, pool_maxsize=8, max_retries=0)
+        session.mount("https://", adapter)
+        session.mount("http://", adapter)
+        try:
+            import urllib3
+            urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+        except Exception:
+            pass
+        _HTTP_SESSION = session
+    return _HTTP_SESSION
+
+
+def _http_get_bytes_requests(url, timeout):
+    """GET *url* through the reused Session, retrying transient failures."""
+    session = _get_http_session()
+    last_exc = None
+    for attempt in range(1, DOWNLOAD_MAX_ATTEMPTS + 1):
+        try:
+            resp = session.get(url, timeout=timeout)
+            if resp.status_code in DOWNLOAD_RETRY_STATUS:
+                raise requests.exceptions.HTTPError(
+                    f"HTTP {resp.status_code}", response=resp)
+            resp.raise_for_status()
+            return resp.content, resp.headers.get("Content-Type", "")
+        except requests.exceptions.HTTPError as e:
+            status = getattr(getattr(e, "response", None), "status_code", None)
+            if status not in DOWNLOAD_RETRY_STATUS:
+                raise  # 4xx etc. — not transient, do not retry
+            last_exc = e
+        except (requests.exceptions.ConnectionError,
+                requests.exceptions.Timeout) as e:
+            last_exc = e
+        if attempt < DOWNLOAD_MAX_ATTEMPTS:
+            delay = DOWNLOAD_BACKOFF_BASE * (2 ** (attempt - 1))
+            print(f"      ↻ ESM request failed ({last_exc}); "
+                  f"retry {attempt}/{DOWNLOAD_MAX_ATTEMPTS - 1} in {delay:.0f}s")
+            time.sleep(delay)
+    raise last_exc
+
+
+def _http_get_bytes_urllib(url, timeout, ctx):
+    """urllib fallback with the same retry/backoff policy."""
+    last_exc = None
+    for attempt in range(1, DOWNLOAD_MAX_ATTEMPTS + 1):
+        try:
+            req = urllib.request.Request(url)
+            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+                return resp.read(), resp.headers.get("Content-Type", "")
+        except urllib.error.HTTPError as e:
+            if e.code not in DOWNLOAD_RETRY_STATUS:
+                raise  # not transient
+            last_exc = e
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            last_exc = e
+        if attempt < DOWNLOAD_MAX_ATTEMPTS:
+            delay = DOWNLOAD_BACKOFF_BASE * (2 ** (attempt - 1))
+            print(f"      ↻ ESM request failed ({last_exc}); "
+                  f"retry {attempt}/{DOWNLOAD_MAX_ATTEMPTS - 1} in {delay:.0f}s")
+            time.sleep(delay)
+    raise last_exc
+
+
 def download_esm_waveform(event_id, stations=None, catalog="ESM", timeout=180,
                           token_file=None):
     """
@@ -592,17 +697,18 @@ def download_esm_waveform(event_id, stations=None, catalog="ESM", timeout=180,
     )
     url = f"{ESM_EVENTDATA_URL}?{qs}"
     try:
-        req = urllib.request.Request(url)
-        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
-            data = resp.read()
-            ct = resp.headers.get("Content-Type", "")
-            print(f"      Downloaded {len(data)} bytes (Content-Type: {ct})")
-            # Detect non-ZIP responses (e.g. HTML error pages)
-            if len(data) < 4 or data[:2] != b"PK":
-                preview = data[:200].decode("utf-8", errors="replace")
-                print(f"      ⚠ Not a ZIP file. First bytes: {preview[:120]}...")
-                return None
-            return data
+        # Reuse one HTTP connection; retry only transient failures.
+        if _get_http_session() is not None:
+            data, ct = _http_get_bytes_requests(url, timeout)
+        else:
+            data, ct = _http_get_bytes_urllib(url, timeout, ctx)
+        print(f"      Downloaded {len(data)} bytes (Content-Type: {ct})")
+        # Detect non-ZIP responses (e.g. HTML error pages)
+        if len(data) < 4 or data[:2] != b"PK":
+            preview = data[:200].decode("utf-8", errors="replace")
+            print(f"      ⚠ Not a ZIP file. First bytes: {preview[:120]}...")
+            return None
+        return data
     except Exception as e:
         print(f"  ⚠ Download failed for event {event_id}: {e}")
         return None
@@ -636,6 +742,7 @@ def parse_dyna_ascii(content_bytes):
     lines = text.split("\n")
 
     metadata = {
+        "event_id": "",
         "event_name": "",
         "station": "",
         "network": "",
@@ -669,8 +776,13 @@ def parse_dyna_ascii(content_bytes):
                     key, _, val = line.partition(": ")
                     val = val.strip()
                     kl = key.lower()
-                    if "event_name" in kl or "event name" in kl:
-                        metadata["event_name"] = val
+                    if "event_id" in kl or "event id" in kl:
+                        # ESM DYNA header: EVENT_ID: IT-2012-0010
+                        metadata["event_id"] = val.strip()
+                    elif "event_name" in kl or "event name" in kl:
+                        # ESM writes "EVENT_NAME: None" when unnamed
+                        if val.strip().lower() not in ("", "none", "nan", "unknown"):
+                            metadata["event_name"] = val.strip()
                     elif "station" in kl and "code" in kl:
                         # Get last word as station code
                         words = val.replace(",", "").split()
@@ -788,6 +900,7 @@ def parse_dyna_ascii(content_bytes):
     dt = metadata["dt"] if metadata["dt"] is not None else (dt_from_data or 0.005)
 
     return {
+        "event_id": metadata["event_id"],
         "event_name": metadata["event_name"] or "Unknown",
         "station": metadata["station"] or "UNK",
         "network": metadata["network"] or "",
@@ -1082,6 +1195,10 @@ def build_tiers(mag, depth, epi, vs30, faulting):
       Vs30 is widened first (Tier 1), then dropped entirely (Tier 2),
       before expanding hypocentral distance (Tier 3) and magnitude (Tier 4).
 
+    NOTE: the conditional magnitude ±2.0 tier is NOT included here — it is
+    built by build_extreme_tier() and executed only when the number of
+    retrieved waveforms is lower than LOW_COUNT_WAVEFORM_THRESHOLD (10).
+
     Parameters
     ----------
     mag, depth, epi, vs30, faulting : float/str
@@ -1099,6 +1216,28 @@ def build_tiers(mag, depth, epi, vs30, faulting):
         {"label": "Tier 4: Magnitude expanded (±1.0), hyp max (±30 km)",
          "mag_range": 1.0, "depth": (-5, 10), "hyp_tol": 30, "vs30_range": None},
     ]
+
+
+def build_extreme_tier():
+    """
+    Build the CONDITIONAL extreme tier (magnitude ±2.0).
+
+    This tier is deliberately kept OUT of build_tiers() because it must be
+    applied ONLY and IF ONLY the number of retrieved waveforms is lower than
+    LOW_COUNT_WAVEFORM_THRESHOLD (10 waveforms = 5 station pairs).  When that
+    condition is met, magnitude is widened to ±2.0 while every other criterion
+    stays at its widest regular value (no Vs30 filter, ±30 km R_hyp tolerance).
+    """
+    return {
+        "label": (f"Tier 5 (conditional): Magnitude expanded (±{EXTREME_MAG_RANGE}), "
+                  f"hyp max (±30 km) — only if <{LOW_COUNT_WAVEFORM_THRESHOLD} waveforms"),
+        "mag_range": EXTREME_MAG_RANGE,
+        "depth": (-5, 10),
+        "hyp_tol": 30,
+        "vs30_range": None,
+        "conditional": True,
+        "trigger_below": LOW_COUNT_WAVEFORM_THRESHOLD,
+    }
 
 
 def params_from_tier(tier, mag, depth, epi, vs30, faulting):
@@ -1417,8 +1556,13 @@ def main():
     tiers = build_tiers(mag, depth, epi, vs30, faulting)
     all_records = []      # accumulated across tiers with _tier label
     tier_results = []      # capture attempts for report
+    applied_tiers = []     # tiers actually executed (regular + conditional)
 
-    for tier_idx, tier in enumerate(tiers):
+    def run_tier_search(tier, tier_idx, is_last_tier=False, is_final=False):
+        """Query ESM for one tier and accumulate its matching records.
+
+        Returns the number of channel records accumulated so far.
+        """
         params = params_from_tier(tier, mag, depth, epi, vs30, faulting)
         print(f"\n  {tier['label']}:")
         print(format_params_short(params))
@@ -1428,7 +1572,7 @@ def main():
             print("  ⚠ Query failed, trying broader...")
             tier_results.append({"label": tier["label"], "params": params,
                                 "n_raw": 0, "n_filtered": 0, "status": "Query failed"})
-            continue
+            return len(all_records)
 
         # ------------------------------------------------------------------
         # CLIENT-SIDE FILTER: Hypocentral distance
@@ -1471,16 +1615,42 @@ def main():
 
         if len(all_records) >= args.min_seeds:
             print(f"  ✅ Enough channels ({len(all_records)}) for ≥{args.min_seeds} waveforms")
-            break
+            return len(all_records)
+
+        n_wave = len(all_records) // 2 * 2
+        print(f"     ({len(records)} in epicentral pre-filter, {len(all_records)} accumulated)")
+        # The conditional ±2.0 magnitude tier is still pending when too few
+        # waveforms were retrieved (< LOW_COUNT_WAVEFORM_THRESHOLD).
+        extreme_pending = len(all_records) < LOW_COUNT_WAVEFORM_THRESHOLD
+        if is_final or (is_last_tier and not extreme_pending):
+            print(f"  ⚠ Only ~{n_wave} waveforms — below requested minimum ({args.min_seeds}). "
+                  f"Continuing with what is available.")
         else:
-            n_wave = len(all_records) // 2 * 2
-            print(f"     ({len(records)} in epicentral pre-filter, {len(all_records)} accumulated)")
-            if tier is tiers[-1]:
-                print(f"  ⚠ Only ~{n_wave} waveforms — below requested minimum ({args.min_seeds}). "
-                      f"Continuing with what is available.")
-            else:
-                print(f"  ⚠ Only enough for ~{n_wave} waveforms "
-                      f"(need ≥{args.min_seeds} waveforms = {min_pairs} pairs), broadening...")
+            print(f"  ⚠ Only enough for ~{n_wave} waveforms "
+                  f"(need ≥{args.min_seeds} waveforms = {min_pairs} pairs), broadening...")
+        return len(all_records)
+
+    for tier_idx, tier in enumerate(tiers):
+        applied_tiers.append(tier)
+        if run_tier_search(tier, tier_idx,
+                           is_last_tier=(tier is tiers[-1])) >= args.min_seeds:
+            break
+
+    # ==================================================================
+    #  CONDITIONAL EXTREME TIER — magnitude ±2.0
+    #  GUARD: applied ONLY and IF ONLY the number of retrieved waveforms
+    #  is lower than LOW_COUNT_WAVEFORM_THRESHOLD (10).  It is never used
+    #  otherwise, and it never replaces the regular tiers above.
+    # ==================================================================
+    n_retrieved_waveforms = len(all_records) // 2 * 2
+    if (n_retrieved_waveforms < LOW_COUNT_WAVEFORM_THRESHOLD
+            and len(all_records) < args.min_seeds):
+        print(f"\n  ⚠ Only {n_retrieved_waveforms} waveforms retrieved "
+              f"(< {LOW_COUNT_WAVEFORM_THRESHOLD}): applying conditional "
+              f"magnitude tier ±{EXTREME_MAG_RANGE}.")
+        extreme_tier = build_extreme_tier()
+        applied_tiers.append(extreme_tier)
+        run_tier_search(extreme_tier, len(tiers), is_final=True)
 
     if len(all_records) < args.min_seeds:
         n = len(all_records)
@@ -1624,6 +1794,22 @@ def main():
             allowed_stations.add((eid, stn))
     print(f"     Tier-filtered: {len(allowed_stations)} (event, station) pairs")
 
+    # Map ESM event id → human-readable source name (used when an archived
+    # DYNA header has no EVENT_NAME, e.g. "EVENT_NAME: None").
+    eid_to_name = {
+        r.get("esm_event_id", ""): r.get("event_source_name", "")
+        for r in all_records if r.get("esm_event_id")
+    }
+    # Flatfile metadata keyed by (event id, station), used to fill fields that
+    # archived DYNA headers leave empty (notably Vs30) so that the local-archive
+    # and fresh-download paths produce identical record metadata.
+    rec_meta = {}
+    for r in all_records:
+        _eid = r.get("esm_event_id", "")
+        _stn = r.get("station_code", "")
+        if _eid and _stn:
+            rec_meta[(_eid, _stn)] = r
+
     # ---- 4a. Read existing waveforms from Seed_scenario archive ----
     covered_stations = set()  # (event, station) already obtained locally
     if os.path.isdir(seed_scenario_dir):
@@ -1654,11 +1840,34 @@ def main():
                     parsed["ns_data"] = parsed["ns_data"] / factor
                     parsed["ew_data"] = parsed["ew_data"] / factor
                     parsed["ud_data"] = parsed["ud_data"] / factor
-                ev = parsed["event_name"] or "Unknown"
+                # ---- Event identity ----
+                # Prefer the DYNA header EVENT_ID (this equals the ESM
+                # esm_event_id used in allowed_stations).  Fall back to the
+                # id embedded in the file name:
+                #   {NET}.{STN}.{LOC}.{CH}.D.{EVENT_ID}.ACC.MP.ASC  →  [-4]
+                # Keeping the true event id is essential: otherwise every
+                # archived record collapses into one ("LOCAL", station) group,
+                # so several events recorded at the same station are merged
+                # into a single pair (and the extra events are silently lost).
+                ev_id = (parsed.get("event_id") or "").strip()
+                if not ev_id:
+                    fparts = os.path.basename(fpath).split(".")
+                    if len(fparts) >= 4 and fparts[-1].lower() in ("asc", "txt", "dat", "acc"):
+                        ev_id = fparts[-4]
+                ev_name = (parsed.get("event_name") or "").strip()
+                if not ev_name or ev_name.lower() in ("none", "nan", "unknown"):
+                    ev_name = eid_to_name.get(ev_id, "") or ev_id or "Local"
+                ev = ev_id or "LOCAL"
                 stn = parsed["station"] or "UNK"
-                # Apply tier filter
-                if (ev, stn) not in allowed_stations and allowed_stations:
-                    if not any(s == stn for _, s in allowed_stations):
+                # Apply tier filter on the EXACT (event, station) pair when the
+                # event id is known; fall back to station-only matching only
+                # for legacy archives without an event id.
+                if allowed_stations:
+                    if ev_id:
+                        if (ev_id, stn) not in allowed_stations:
+                            n_skipped += 1
+                            continue
+                    elif not any(s == stn for _, s in allowed_stations):
                         n_skipped += 1
                         continue
                 dt_val = parsed["dt"]
@@ -1672,15 +1881,17 @@ def main():
                     "distance": parsed.get("hyp_dist") or parsed.get("epi_dist"),
                     "vs30_val": parsed.get("vs30"),
                     "depth": parsed.get("depth"),
+                    "source_event": ev,          # real event id (== esm_event_id)
+                    "source": "LOCAL",
                 }
                 if has_multi:
                     all_peer.append({"peer_filename": os.path.basename(fpath) + "_HNN.acc",
-                                     "event_name": ev, "station": stn, "channel": "HNN",
+                                     "event_name": ev_name, "station": stn, "channel": "HNN",
                                      "acc": ns_data, "dt": dt_val,
                                      "pga": float(np.max(np.abs(ns_data))),
                                      **local_meta})
                     all_peer.append({"peer_filename": os.path.basename(fpath) + "_HNE.acc",
-                                     "event_name": ev, "station": stn, "channel": "HNE",
+                                     "event_name": ev_name, "station": stn, "channel": "HNE",
                                      "acc": ew_data, "dt": dt_val,
                                      "pga": float(np.max(np.abs(ew_data))),
                                      **local_meta})
@@ -1694,29 +1905,36 @@ def main():
                     else:
                         channel, acc_data = "HNN", ns_data
                     all_peer.append({"peer_filename": f"{os.path.basename(fpath)}_{channel}.acc",
-                                     "event_name": ev, "station": stn, "channel": channel,
+                                     "event_name": ev_name, "station": stn, "channel": channel,
                                      "acc": acc_data, "dt": dt_val,
                                      "pga": float(np.max(np.abs(acc_data))),
                                      **local_meta})
-                # Mark this station as covered using the parsed event name
-                covered_stations.add((ev, stn))
-                # Also mark it under any matching ESM event ID from allowed_stations
-                # (the parsed event name may differ from esm_event_id)
-                for aeid, astn in allowed_stations:
-                    if astn == stn:
-                        covered_stations.add((aeid, stn))
+                # Mark this exact (event, station) pair as covered, so the
+                # downloader is not asked for it again — and, crucially, so it
+                # does NOT suppress other events recorded at the same station.
+                if ev_id:
+                    covered_stations.add((ev_id, stn))
+                else:
+                    for aeid, astn in allowed_stations:
+                        if astn == stn:
+                            covered_stations.add((aeid, stn))
             if n_skipped > 0:
                 print(f"     (skipped {n_skipped} files not matching tier filters)")
-            # Tag local entries with metadata from the file headers
+            # Tag local entries with metadata from the file headers.
+            # NOTE: source_event already holds the real event id; do NOT
+            # overwrite it with "LOCAL", otherwise all events recorded at the
+            # same station collapse into one group downstream.
             for r in all_peer:
-                r["source_event"] = "LOCAL"
-                # Use values from the DYNA file header when available
+                _rm = rec_meta.get((r.get("source_event"), r.get("station")), {})
+                # Use values from the DYNA file header when available,
+                # otherwise fall back to the flatfile record, then scenario.
                 if r.get("magnitude") is None:
-                    r["magnitude"] = mag
+                    r["magnitude"] = safe_float(_rm.get("mw"), mag)
                 if r.get("distance") is None:
-                    r["distance"] = scenario_hyp
+                    r["distance"] = safe_float(_rm.get("hyp_dist"), scenario_hyp)
                 if r.get("vs30_val") is None:
-                    r["vs30_val"] = vs30
+                    _vs30 = _rm.get("preferred_vs30_m_s") or _rm.get("vs30_m_s")
+                    r["vs30_val"] = safe_float(_vs30, vs30) if _vs30 else vs30
                 if not r.get("event_name", "").strip():
                     r["event_name"] = "Local"
             print(f"     → {len(all_peer)} component files read from local archive")
@@ -1774,6 +1992,7 @@ def main():
         eid_records = event_stations.get(eid, {}).get("records", [])
         for r in results:
             r["source_event"] = eid
+            r["source"] = "ESM"
             # Keep header values when available, fill flatfile values as fallback
             if r.get("magnitude") is None:
                 stn_records = [rec for rec in eid_records
@@ -1796,7 +2015,7 @@ def main():
         all_peer.extend(results)
         print(f"      ✓ {len(results)} component files")
 
-    n_local = sum(1 for p in all_peer if p.get("source_event") == "LOCAL")
+    n_local = sum(1 for p in all_peer if p.get("source") == "LOCAL")
     n_dl = len(all_peer) - n_local
     parts = []
     if n_local:
@@ -1811,24 +2030,25 @@ def main():
         sys.exit(1)
 
     # ==================================================================
-    #  TIERED PAIR SELECTION — filter the raw inventory by progressive
-    #  magnitude / distance criteria using the file metadata.
+    #  PAIR SELECTION — hard cap (30 pairs = 60 waveform files) applied to
+    #  the pairs CLOSEST to the target in magnitude–distance space.
     #
     #  This second filter is only applied when the first filter (ESM
     #  flatfile query) returned ≥ min_seeds records (default 50 records
     #  = 25 station pairs).  If fewer records were found, the tiered
-    #  refinement is skipped and all complete station pairs from the
-    #  downloaded inventory enter scoring directly.
+    #  refinement is skipped and the complete station pairs are capped
+    #  by proximity as well.
     #
-    #  When active, the first 3 tiers match the original search tiers
-    #  (vs30 is ignored here because the raw inventory was already
-    #  filtered by the ESM flatfile query which included vs30 criteria).
+    #  The tier windows mirror the tiers that actually produced the records
+    #  (including the conditional ±2.0 magnitude tier).  Because the applied
+    #  tiers are nested, their union equals the widest applied window.
     #
-    #  If 50 complete station pairs are found → stop and score those.
-    #  Otherwise relax in two extra steps:
-    #      Tier 3:  mag ±0.75, dist ±20 km
-    #      Tier 4:  mag ±0.75, dist ±25 km
-    #  If still < 50 pairs, warn the user.
+    #  Within that window, pairs are ranked by the same composite proximity
+    #  score used before download:
+    #      proximity = |M_pair − M_target| + |R_hyp_pair − R_hyp_target| / 50
+    #  The TARGET_PAIRS closest pairs are kept; a deterministic
+    #  (event, station) tie-break makes the result independent of the
+    #  download/archive iteration order.
     # ==================================================================
 
     # Build all possible station pairs from the raw inventory
@@ -1836,74 +2056,91 @@ def main():
     for p in all_peer:
         raw_groups[(p["source_event"], p["station"])][p["channel"]] = p
 
+    # Hard cap on the number of station pairs entering scoring.
+    # max_pairs = max_seeds // 2 → default 60 // 2 = 30 pairs (60 files).
+    TARGET_PAIRS = max_pairs
+
+    def _pair_proximity(comps):
+        """Composite M–R proximity of a pair to the target scenario.
+
+        Lower = closer to the target:
+            |M_pair − M_target| + |R_hyp_pair − R_hyp_target| / 50
+        """
+        p_ns = comps.get("HNN") or next(iter(comps.values()))
+        p_mag = p_ns.get("magnitude") or mag
+        p_dist = p_ns.get("distance") or scenario_hyp
+        return abs(p_mag - mag) + abs(p_dist - scenario_hyp) / 50.0
+
     if len(all_records) >= args.min_seeds:
-        # ── Enough records: run the tiered pair refinement ──
+        # ── Enough records: run the pair refinement ──
         pair_tiers = [
-            {"label": "Tier 0 (tight)",    "mag_range": 0.5,  "hyp_tol": 10},
-            {"label": "Tier 1 (vs30 wide)","mag_range": 0.5,  "hyp_tol": 10},
-            {"label": "Tier 2 (no vs30)",  "mag_range": 0.5,  "hyp_tol": 10},
-            {"label": "Tier 3 (mag relax)","mag_range": 0.75, "hyp_tol": 20},
-            {"label": "Tier 4 (dist max)", "mag_range": 0.75, "hyp_tol": 25},
+            {"label": f"Pair filter — {t['label']}",
+             "mag_range": t["mag_range"], "hyp_tol": t["hyp_tol"]}
+            for t in applied_tiers
         ]
-        TARGET_PAIRS = 50
+
+        # Applied tiers are nested (mag_range / hyp_tol never shrink), so the
+        # widest one defines the admissible candidate set.
+        widest = max(pair_tiers, key=lambda t: (t["mag_range"], t["hyp_tol"]))
+        m_min = mag - widest["mag_range"]
+        m_max = mag + widest["mag_range"]
+        d_min = max(0, scenario_hyp - widest["hyp_tol"])
+        d_max = scenario_hyp + widest["hyp_tol"]
+
+        candidates = []
+        for key, comps in raw_groups.items():
+            if "HNN" not in comps or "HNE" not in comps:
+                continue
+            p_ns = comps["HNN"]
+            p_mag = p_ns.get("magnitude") or mag
+            p_dist = p_ns.get("distance") or scenario_hyp
+            if m_min <= p_mag <= m_max and d_min <= p_dist <= d_max:
+                candidates.append((key, comps, p_mag, p_dist))
+
+        # Keep the TARGET_PAIRS pairs CLOSEST to the target in magnitude–
+        # distance space.  The (event, station) tie-break makes the result
+        # deterministic and independent of download/archive order.
+        candidates.sort(key=lambda c: (_pair_proximity(c[1]), c[0]))
 
         selected_stations = {}  # (event, stn) → comps
-        print("\n── Tiered pair selection from raw inventory ──")
-        for tier_cfg in pair_tiers:
-            m_min = mag - tier_cfg["mag_range"]
-            m_max = mag + tier_cfg["mag_range"]
-            d_max = scenario_hyp + tier_cfg["hyp_tol"]
-            d_min = max(0, scenario_hyp - tier_cfg["hyp_tol"])
-            print(f"  Criteria: M∈[{m_min:.2f},{m_max:.2f}]  R∈[{d_min:.1f},{d_max:.1f}] km")
-            n_new = 0
-            n_checked = 0
-            for key, comps in raw_groups.items():
-                if key in selected_stations:
-                    continue
-                if "HNN" not in comps or "HNE" not in comps:
-                    continue
-                p_ns = comps["HNN"]
-                p_mag = p_ns.get("magnitude") or mag
-                p_dist = p_ns.get("distance") or scenario_hyp
-                n_checked += 1
-                if not (m_min <= p_mag <= m_max and d_min <= p_dist <= d_max):
-                    if n_checked <= 3:
-                        print(f"    ✗  {key[1]:<12s}  M={p_mag:.2f}  R={p_dist:.1f} km  (outside window)")
-                    continue
-                selected_stations[key] = comps
-                n_new += 1
-                print(f"    ✓  {key[1]:<12s}  M={p_mag:.2f}  R={p_dist:.1f} km")
-                if len(selected_stations) >= TARGET_PAIRS:
-                    break
-            print(f"  {tier_cfg['label']}: +{n_new} new  (checked {n_checked}, total {len(selected_stations)} pairs)")
+        print("\n── Pair selection from raw inventory ──")
+        print(f"  Window (widest applied tier): M∈[{m_min:.2f},{m_max:.2f}]  "
+              f"R∈[{d_min:.1f},{d_max:.1f}] km")
+        for key, comps, p_mag, p_dist in candidates:
             if len(selected_stations) >= TARGET_PAIRS:
-                print(f"  ✅ Reached {TARGET_PAIRS} pairs — stopping")
                 break
+            selected_stations[key] = comps
+            print(f"    ✓  {key[1]:<12s}  M={p_mag:.2f}  R={p_dist:.1f} km  "
+                  f"(proximity={_pair_proximity(comps):.3f})")
+        print(f"  Kept {len(selected_stations)}/{len(candidates)} pairs closest "
+              f"to the target (cap = {TARGET_PAIRS} pairs = {TARGET_PAIRS*2} files)")
 
         if len(selected_stations) < TARGET_PAIRS:
             n = len(selected_stations)
-            print(f"\n  ⚠ Only {n} complete station pairs after all relaxations.")
-            print(f"     Requested at least {TARGET_PAIRS} pairs for scoring.")
+            print(f"\n  ⚠ Only {n} complete station pairs inside the window.")
+            print(f"     Requested up to {TARGET_PAIRS} pairs for scoring.")
             if n == 0:
                 print("  ❌ No station pairs — aborting.")
                 shutil.rmtree(tmp, ignore_errors=True)
                 sys.exit(1)
             print(f"     → Continuing with the {n} pairs that were found.")
-            print("     ⚠ You did your best — consider a broader scenario or more data.")
     else:
-        # ── Too few records: skip tiered pair refinement, use all complete pairs ──
+        # ── Too few records: skip tiered pair refinement, cap complete pairs ──
         print(f"\n  ⚠ First filter found only {len(all_records)} records "
               f"(<{args.min_seeds}), skipping tiered pair refinement.")
-        selected_stations = {}
-        for key, comps in raw_groups.items():
-            if "HNN" in comps and "HNE" in comps:
-                selected_stations[key] = comps
+        candidates = [
+            (key, comps) for key, comps in raw_groups.items()
+            if "HNN" in comps and "HNE" in comps
+        ]
+        candidates.sort(key=lambda c: (_pair_proximity(c[1]), c[0]))
+        selected_stations = dict(candidates[:TARGET_PAIRS])
         n_pairs = len(selected_stations)
         if n_pairs == 0:
             print("  ❌ No complete station pairs (HNN+HNE) in inventory — aborting.")
             shutil.rmtree(tmp, ignore_errors=True)
             sys.exit(1)
-        print(f"     → Using all {n_pairs} complete station pairs directly for scoring.")
+        print(f"     → Using the {n_pairs} complete pair(s) closest to the "
+              f"target (cap = {TARGET_PAIRS} pairs).")
 
     # Build station_items from the filtered selection
     station_items = list(selected_stations.items())
@@ -1932,7 +2169,7 @@ def main():
         raw_mags = [v["mag"] for v in raw_stations.values()]
         raw_dists = [v["dist"] for v in raw_stations.values()]
         ax.scatter(raw_mags, raw_dists, c="#e5e7eb", s=14, alpha=0.5,
-                   label=f"Raw inventory ({len(raw_stations)} stations)", zorder=2)
+                   label=f"Raw inventory ({len(raw_stations)} event–station pairs)", zorder=2)
 
         # ── Refined selection: stations that passed the tiered pair filter ──
         ref_mags, ref_dists = [], []
@@ -1942,7 +2179,7 @@ def main():
                 ref_mags.append(p_ns.get("magnitude") or mag)
                 ref_dists.append(p_ns.get("distance") or scenario_hyp)
             ax.scatter(ref_mags, ref_dists, c="#93c5fd", s=20, alpha=0.7,
-                       label=f"Refined inventory ({len(selected_stations)} stations)", zorder=3)
+                       label=f"Refined inventory ({len(selected_stations)} event–station pairs)", zorder=3)
 
         # Mark the target scenario
         ax.scatter([mag], [scenario_hyp], marker="*", c="#dc2626", s=200,
@@ -1950,7 +2187,10 @@ def main():
 
         # Draw tier rectangles
         tier_list = build_tiers(mag, depth, epi, vs30, faulting)
-        tier_colors = ["#dbeafe", "#e0e7ff", "#f3e8ff", "#fef3c7", "#fee2e2"]
+        # Include the conditional ±2.0 magnitude tier only if it was applied
+        if any("conditional" in tr["label"] for tr in tier_results):
+            tier_list.append(build_extreme_tier())
+        tier_colors = ["#dbeafe", "#e0e7ff", "#f3e8ff", "#fef3c7", "#fee2e2", "#ffedd5"]
         for ti, tier in enumerate(tier_list):
             if ti >= len(tier_colors):
                 break
@@ -2120,18 +2360,21 @@ def main():
     #  STEP 7 — Final selection: keep top-N best-matching pairs
     #  CRITERION:
     #  ───────────────────────────────────────────────────────────────
-    #  From all scored station pairs (sorted by ascending MSPE), keep
-    #  the top N where:
+    #  The candidate pool entering scoring was already capped to the
+    #  max_pairs station pairs CLOSEST to the target in magnitude–distance
+    #  space (see PAIR SELECTION above).  Within that capped pool, pairs are
+    #  ranked by ascending MSPE and the top N are kept:
     #      N = min(max_pairs, len(scored_pairs))
     #  with:
-    #      max_pairs = max_seeds // 2   (default 50 waveform files → 25 pairs)
+    #      max_pairs = max_seeds // 2   (default 60 waveform files → 30 pairs)
     #      min_pairs = ceil(min_seeds / 2) (default 50 waveform files → 25 pairs)
     #
     #  This ensures:
     #    - At least min_pairs are saved (if available)
-    #    - At most max_pairs are saved
+    #    - At most max_pairs are saved (default 30 pairs = 60 files)
     #    - Only complete station pairs (HNN + HNE) are included
-    #    - Pairs are selected purely by RotD50 spectral match to GMPE target
+    #    - The kept SET is the max_pairs closest in M–R; its output ordering
+    #      is by RotD50 spectral match to the GMPE target
     #
     #  Output files are named: file{NNN}_{STATION}_{CHANNEL}.acc
     #  and placed in Input{SUFFIX}/ (inputs for rspm09) alongside target.tgt.

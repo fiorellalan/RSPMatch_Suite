@@ -1,6 +1,6 @@
 ================================================================================
   SEED ACCELEROGRAM SELECTION REPORT
-  Generated: 2026-07-13 18:59:13
+  Generated: 2026-11-13 11:10:51
   Config:    config_first_test_Ak2014.json
 ================================================================================
 
@@ -9,104 +9,89 @@
   Depth:             12.0 km
   Epicentral dist:   10.0 km
   Hypocentral dist:  15.6 km
-  Vs30:              980.0 m/s
-  Faulting:          SS
-  Rake:              0
+  Vs30:              1000.0 m/s
+  Faulting:          TF
+  Rake:              90
   Target file:       target_first_test_Ak2014.tgt
 
 ─── Search criteria & broadening attempts ───
 
 Attempt                                          Raw Filtered Status              
 --------------------------------------------------------------------------------
-Initial search                                     1        1 ⚠ Broadening        
+Initial search                                     1        0 ⚠ Broadening        
                                                   min-magnitude: 5.1
                                                   max-magnitude: 6.1
                                                   min-epicentral-distance: 0
                                                   max-epicentral-distance: 32.0
                                                   quality-class: BEST,GOOD
                                                   processing-type: MP
-                                                  min-vs30: 780.0
-                                                  max-vs30: 1180.0
+                                                  min-vs30: 800.0
+                                                  max-vs30: 1200.0
                                                   min-event-depth: 7.0
                                                   max-event-depth: 22.0
 
-Tier 1: Vs30 widened (±500 m/s)                    6        4 ⚠ Broadening        
+Tier 1: Vs30 widened (±500 m/s)                    1        0 ⚠ Broadening        
                                                   min-magnitude: 5.1
                                                   max-magnitude: 6.1
                                                   min-epicentral-distance: 0
                                                   max-epicentral-distance: 32.0
                                                   quality-class: BEST,GOOD
                                                   processing-type: MP
-                                                  min-vs30: 480.0
-                                                  max-vs30: 1480.0
+                                                  min-vs30: 500.0
+                                                  max-vs30: 1500.0
                                                   min-event-depth: 7.0
                                                   max-event-depth: 22.0
 
-Tier 2: Vs30 filter removed                       25       13 ⚠ Broadening        
+Tier 2: Vs30 filter removed                       96       68 ✅ Enough            
                                                   min-magnitude: 5.1
                                                   max-magnitude: 6.1
                                                   min-epicentral-distance: 0
                                                   max-epicentral-distance: 32.0
-                                                  quality-class: BEST,GOOD
-                                                  processing-type: MP
-                                                  min-event-depth: 7.0
-                                                  max-event-depth: 22.0
-
-Tier 3: Hyp-distance expanded (±20 km)            45       26 ⚠ Broadening        
-                                                  min-magnitude: 5.1
-                                                  max-magnitude: 6.1
-                                                  min-epicentral-distance: 0
-                                                  max-epicentral-distance: 42.0
-                                                  quality-class: BEST,GOOD
-                                                  processing-type: MP
-                                                  min-event-depth: 7.0
-                                                  max-event-depth: 22.0
-
-Tier 4: Magnitude expanded (±1.0), hyp max (±30 km)    370      307 ✅ Enough            
-                                                  min-magnitude: 4.6
-                                                  max-magnitude: 6.6
-                                                  min-epicentral-distance: 0
-                                                  max-epicentral-distance: 52.0
                                                   quality-class: BEST,GOOD
                                                   processing-type: MP
                                                   min-event-depth: 7.0
                                                   max-event-depth: 22.0
 
 ─── Accepted records ───
-  Total channel records:    303
-  Unique events:            97
-  Unique stations:          196
+  Total channel records:    68
+  Unique events:            9
+  Unique stations:          43
 
 ─── Selected station pairs (sorted by score, best first) ───
 
  Pair                   Event     Station    Mag   R_hyp   Vs30   Score    MSPE%  +Score   +MSPE%        α     θ°    PGA_NS    PGA_EW  Filename
 -----------------------------------------------------------------------------------------------------------------------------------------------
- P001                    None        VLMS    4.9      39    527    94.2     5.76    94.2     5.76   0.0946      1.04      0.82  file001_VLMS_HNN.acc
- P002                    None        5401    5.2      34    459    95.6     4.45    95.6     4.45   0.0336      2.10      2.77  file003_5401_HNN.acc
- P003                    None         SRN    5.0      30    814    94.3     5.67    94.3     5.67   0.1772      0.45      0.53  file005_SRN_HNN.acc
- P004                    None         ZKR    4.9      30    522    94.1     5.91    94.1     5.91   0.0641      1.26      1.09  file007_ZKR_HNN.acc
- P005                    None        MELA    5.1      35    980    90.1     9.93    90.1     9.93   0.0407      2.28      1.72  file009_MELA_HNN.acc
- P006                    None        AC02    4.9      19    327    86.3    13.66    86.3    13.66   0.0179      2.82      6.01  file011_AC02_HNN.acc
- P007                    None        KRK1    5.0      37    421    87.5    12.47    87.5    12.47   0.1322      0.56      0.57  file013_KRK1_HNN.acc
- P008                    None        YTMZ    5.0      38    518    76.0    23.95    76.0    23.95   0.1130      0.73      0.86  file015_YTMZ_HNN.acc
- P009                    None        1206    5.3      15    356    71.9    28.15    71.9    28.15   0.0055     17.76     12.11  file017_1206_HNN.acc
- P010                    None        8101    5.2      35    278    67.6    32.36    67.6    32.36   0.0434      2.37      1.78  file019_8101_HNN.acc
- P011                    None        KASA    5.0      33   1006    63.7    36.26    63.7    36.26   0.2824      0.23      0.29  file021_KASA_HNN.acc
- P012                    None        ART2    5.5      38    643    61.3    38.68    61.3    38.68   0.2280      0.35      0.32  file023_ART2_HNN.acc
- P013                    None         NAS    6.0      40    291    62.4    37.55    62.4    37.55   0.0056     14.82     13.06  file025_NAS_HNN.acc
- P014                    None         PRK    4.9      16    604    52.2    47.76    52.2    47.76   0.0421      1.84      1.67  file027_PRK_HNN.acc
- P015                    None        PYL1    5.5      40    980    35.7    64.31    35.7    64.31   0.2023      0.47      0.30  file029_PYL1_HNN.acc
- P016                    None       ARPRA    5.1      36    784    32.8    67.17    32.8    67.17   0.0772      1.06      1.00  file031_ARPRA_HNN.acc
- P017                    None         RNR    5.8      33    539    19.1    80.92    19.1    80.92   0.0092      7.73      8.83  file033_RNR_HNN.acc
- P018                    None        AC04    4.9      19    980     0.0   117.55     0.0   117.55   0.0144     11.10      2.52  file035_AC04_HNN.acc
- P019                    None        5902    4.9      33    467     0.0   119.62     0.0   119.62   0.0679      0.97      1.42  file037_5902_HNN.acc
- P020                    None        3502    5.1      35    294     0.0   136.22     0.0   136.22   0.0870      0.90      0.64  file039_3502_HNN.acc
- P021                    None        SGMA    5.1      30    980     0.0   166.94     0.0   166.94   0.0988      0.76      0.68  file041_SGMA_HNN.acc
- P022                    None        VSK1    6.0      25    652     0.0   163.55     0.0   163.55   0.0137      5.63      5.29  file043_VSK1_HNN.acc
- P023                    None        SIT2    4.9      31    385     0.0   205.48     0.0   205.48   0.0351      2.50      1.91  file045_SIT2_HNN.acc
- P024                    None        TRIV    5.1      35    980     0.0   298.10     0.0   298.10   0.0976      0.79      0.65  file047_TRIV_HNN.acc
- P025                    None         CMM    5.7      38    980     0.0   329.97     0.0   329.97   0.1122      0.57      0.70  file049_CMM_HNN.acc
+ P001               v20120032       MIR02    5.5      11   1000    96.3     3.72    96.3     3.72   0.0069     12.72     11.14  file001_MIR02_HNN.acc
+ P002               v20120032       T0819    5.5      10    208    95.6     4.43    95.6     4.43   0.0064     14.61     11.73  file003_T0819_HNN.acc
+ P003                 Unknown        ARG2    5.4      19    417    95.4     4.56    95.4     4.56   0.0078      9.58     11.46  file005_ARG2_HNN.acc
+ P004                 Unknown         JAN    5.5      25    399    94.3     5.65    94.3     5.65   0.0158      5.91      6.25  file007_JAN_HNN.acc
+ P005               v20120032         CRP    5.5      14   1000    93.1     6.89    93.1     6.89   0.0139      6.37      8.46  file009_CRP_HNN.acc
+ P006               v20120032         MRN    5.5      10    208    89.6    10.41    89.6    10.41   0.0042     21.83     25.70  file011_MRN_HNN.acc
+ P007               v20120032       T0818    5.5      11   1000    76.8    23.24    76.8    23.24   0.0062     11.61     13.53  file013_T0818_HNN.acc
+ P008                    EM29       T0813    6.0      14   1000    76.8    23.17    76.8    23.17   0.0020     33.84     36.83  file015_T0813_HNN.acc
+ P009                 ITIS058        FRE1    5.3      17    311    71.6    28.35    71.6    28.35   0.0336      2.50      2.58  file017_FRE1_HNN.acc
+ P010               v20120032        MOG0    5.5      11   1000    67.7    32.33    67.7    32.33   0.0147      5.92      4.63  file019_MOG0_HNN.acc
+ P011                    EM29       T0802    6.0      13   1000    63.4    36.60    63.4    36.60   0.0022     29.64     26.39  file021_T0802_HNN.acc
+ P012                    EM29         CRP    6.0      19   1000    45.4    54.65    45.4    54.65   0.0056     17.62     11.94  file023_CRP_HNN.acc
+ P013                    EM29       T0814    6.0      12   1000    41.0    59.05    41.0    59.05   0.0021     50.50     44.43  file025_T0814_HNN.acc
+ P014                    EM29       T0811    6.0      16   1000    15.8    84.15    15.8    84.15   0.0040     20.59     19.31  file027_T0811_HNN.acc
+ P015                    EM29       T0800    6.0      16   1000    13.9    86.11    13.9    86.11   0.0024     25.38     33.71  file029_T0800_HNN.acc
+ P016                    EM29       MIR05    6.0      18   1000    13.2    86.80    13.2    86.80   0.0030     27.46     17.73  file031_MIR05_HNN.acc
+ P017                    EM29         CNT    6.0      23    174     0.0   117.95     0.0   117.95   0.0033     29.99     22.41  file033_CNT_HNN.acc
+ P018                    EM29       T0824    6.0      16   1000     0.0   114.79     0.0   114.79   0.0040     14.46     22.84  file035_T0824_HNN.acc
+ P019                    EM29        SMS0    6.0      19   1000     0.0   154.73     0.0   154.73   0.0037     17.88     17.76  file037_SMS0_HNN.acc
+ P020               v20120032       MIR06    5.5      22   1000     0.0   189.49     0.0   189.49   0.0248      3.61      2.75  file039_MIR06_HNN.acc
+ P021                    EM29       MIR08    6.0      12   1000     0.0   158.26     0.0   158.26   0.0025     24.78     22.33  file041_MIR08_HNN.acc
+ P022                    EM29       MIR02    6.0      10   1000     0.0   184.42     0.0   184.42   0.0023     23.73     21.72  file043_MIR02_HNN.acc
+ P023                    EM29       MIR03    6.0      14   1000     0.0   229.48     0.0   229.48   0.0025     32.73     20.81  file045_MIR03_HNN.acc
+ P024                    EM29       T0818    6.0      13   1000     0.0   276.50     0.0   276.50   0.0025     27.95     24.31  file047_T0818_HNN.acc
+ P025                    EM29       MIR04    6.0      15   1000     0.0   268.08     0.0   268.08   0.0021     30.71     39.98  file049_MIR04_HNN.acc
+ P026                    EM29       MIR01    6.0       8   1000     0.0   217.96     0.0   217.96   0.0018     38.04     41.95  file051_MIR01_HNN.acc
+ P027                    EM29        MOG0    6.0      18   1000     0.0   291.95     0.0   291.95   0.0033     17.04     24.03  file053_MOG0_HNN.acc
+ P028                    EM29        RAV0    6.0      17   1000     0.0   390.00     0.0   390.00   0.0105      8.37      5.87  file055_RAV0_HNN.acc
+ P029               v20120032        RAV0    5.5      22   1000     0.0   420.80     0.0   420.80   0.0608      1.62      1.22  file057_RAV0_HNN.acc
+ P030                    EM29       T0812    6.0      18   1000     0.0   407.93     0.0   407.93   0.0043     18.83     14.15  file059_T0812_HNN.acc
 
-  Total: 25 station pairs (50 waveform files)
+  Total: 30 station pairs (60 waveform files)
   Score = 100 − MSPE_amp  |  α = mean(Target)/mean(RotD50)
   Ranked by Score (amplitude-weighted, shape only) — file001 = best shape match

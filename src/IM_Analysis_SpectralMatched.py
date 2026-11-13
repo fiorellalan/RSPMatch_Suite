@@ -24,6 +24,7 @@ import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib.gridspec as gridspec
 from scipy.signal import welch
+from scipy.integrate import cumulative_trapezoid
 import sys
 import os
 import json
@@ -147,6 +148,115 @@ def plot_para(place, par, sigma, par_seed, par_mtc, ax, bb):
         ax.legend(handles, labels, loc='lower left', bbox_to_anchor=(1, -0.0))
 
 
+def make_param_figure(*, out_pdf, title, pga_pred, sig_pga, pgv_pred, sig_pgv,
+                      ari_pred, sig_ari, husid_pred, sig_husid,
+                      cav_pred, sig_cav,
+                      pga_seed, pgv_seed, BTari_seed, husid_seed, BTcav_seed,
+                      time_seed, aritime_seed, acc_seed, freq_seed, psa_seed,
+                      pga, pgv, BTari, husid, BTcav,
+                      time, aritime, acc, vel, spo, spo_dii,
+                      freq, psa, To, dso):
+    """Parameter comparison figure: seed vs matched vs GMPE prediction.
+
+    The very same layout is used for two different data sets:
+        * the baseline corrected waveform  (Corr_RUN4_*.acc)  -> FIGURE 2
+        * the uncorrected RUN4 waveform                       -> FIGURE 3
+    ``title`` states which data set the panel refers to.
+    """
+    print("\n=== Parameter comparison figure ->", out_pdf, "===")
+    fig2 = plt.figure(figsize=(16, 8))
+    gs1 = gridspec.GridSpec(4, 8)
+    gs1.update(left=0.07, right=0.98, top=0.88, bottom=0.10, wspace=0.9)
+    fig2.suptitle(title, fontsize=20, y=0.98)
+
+    ax1 = fig2.add_subplot(gs1[0, 2:4])
+
+    plot_para(1, pga_pred, sig_pga, np.log10(pga_seed), np.log10(pga), ax1, 0)
+    plot_para(2, pgv_pred, sig_pgv, np.log10(pgv_seed), np.log10(pgv), ax1, 0)
+    plot_para(3, ari_pred, sig_ari, np.log10(BTari_seed), np.log10(BTari), ax1, 0)
+    plot_para(4, husid_pred, sig_husid, np.log10(husid_seed), np.log10(husid), ax1, 0)
+    plot_para(5, cav_pred, sig_cav, np.log10(BTcav_seed), np.log10(BTcav), ax1, 1)
+    print('PGA plotted', pga_pred, pga_seed, pga)
+    print('PGV plotted', pgv_pred, pgv_seed, pgv)
+    print('Arias plotted', ari_pred, BTari_seed, BTari)
+    print('Husid plotted', husid_pred, husid_seed, husid)
+    print('CAVbk plotted', cav_pred, BTcav_seed, BTcav)
+
+    ax1.set_xticks([1, 2, 3, 4, 5])
+    ax1.set_xticklabels(['PGA', 'PGV', 'Arias', 'Husid', 'CAVbk'])
+    ax1.set_ylabel('Log10 Par')
+
+    # Arias intensity comparison
+    ax2 = fig2.add_subplot(gs1[0, 0:2])
+    ax2.plot(time_seed[:len(aritime_seed)],
+             aritime_seed * pga**2 / pga_seed**2, color='red')
+    ax2.plot(time[:len(aritime)], aritime[:len(time)], color='blue')
+    ax2.set_ylabel('Arias Intensity')
+
+    # Acceleration
+    ax3 = fig2.add_subplot(gs1[1, 0:5])
+    ax3.plot(time[:len(acc)], acc)
+    ax3.plot(time_seed[:len(acc_seed)], acc_seed, color='k', alpha=0.5)
+
+    ax3.axhline(0, color='grey', lw=0.5)
+    ax3.set_ylabel(r'$Acc [cm/s^{2}]$')
+
+    # Velocity
+    ax4 = fig2.add_subplot(gs1[2, 0:5])
+    ax4.plot(time[:len(vel)], vel)
+    ax4.axhline(0, color='grey', lw=0.5)
+    ax4.set_ylabel(r'$Vel [cm/s]$')
+
+    # Displacement
+    ax5 = fig2.add_subplot(gs1[3, 0:5])
+    ax5.plot(time[:len(spo)], spo, label='spo (baseline)')
+    ax5.plot(time[:len(spo_dii)], spo_dii, color='green', lw=1.5,
+             label='double integration of the acceleration')
+    ax5.axhline(0, color='grey', lw=0.5)
+    ax5.set_ylabel(r'$Disp [cm]$')
+    ax5.set_xlabel('Time [s]')
+    ax5.legend(fontsize=10, loc='lower left')
+
+    # Response spectra comparison
+    ax6 = fig2.add_subplot(gs1[2:4, 5:8])
+    ax6.loglog(To, dso, color='k')
+    ax6.loglog(To, dso * 0.80, ls='--', color='k')
+    ax6.loglog(To, dso * 1.20, ls='--', color='k')
+    ax6.loglog(freq, psa, color='blue')
+    ax6.loglog(freq_seed, psa_seed, color='red')
+    ax6.grid('both', color='grey', lw=0.2)
+    ax6.set_xlabel('Frequency [Hz]')
+    ax6.set_ylabel(r'$Spectral\ Amplitude\ [cm/s^{2}]$')
+
+    # Quality check traffic lights
+    ax7 = fig2.add_subplot(gs1[0:1, 5:8])
+
+    ari_norm = BTari_seed * pga**2 / pga_seed**2
+    AriCrit = np.abs(ari_norm - BTari) / BTari
+    ax7.scatter(1, 1, marker='o', color='red' if AriCrit > 0.2 else 'green')
+
+    ax7.scatter(2, 1, marker='o',
+                color='green' if (pga_pred - sig_pga <= np.log10(pga) <= pga_pred + sig_pga) else 'red')
+    ax7.scatter(3, 1, marker='o',
+                color='green' if (pgv_pred - sig_pgv <= np.log10(pgv) <= pgv_pred + sig_pgv) else 'red')
+    ax7.scatter(4, 1, marker='o',
+                color='green' if (ari_pred - 2 * sig_ari <= np.log10(BTari) <= ari_pred + 2 * sig_ari) else 'red')
+    ax7.scatter(5, 1, marker='o',
+                color='green' if (husid_pred - 2 * sig_husid <= np.log10(husid) <= husid_pred + 2 * sig_husid) else 'red')
+    ax7.scatter(6, 1, marker='o',
+                color='green' if (cav_pred - 2 * sig_cav <= np.log10(BTcav) <= cav_pred + 2 * sig_cav) else 'red')
+    ax7.scatter(7, 1, marker='o',
+                color='green' if np.max(np.abs(psa - dso) / dso) < 0.15 else 'red')
+
+    ax7.set_xticks([1, 2, 3, 4, 5, 6, 7])
+    ax7.set_xticklabels(['Diff-Arias', 'PGA', 'PGV', 'Arias', 'Husid', 'CAVbk', 'Spec_Tol'])
+    ax7.set_yticks([])
+
+    fig2.savefig(out_pdf)
+    plt.close(fig2)
+    print("Saved:", out_pdf)
+
+
 # --------------------------------------------------------------------------
 # Target spectrum (shared across all runs)
 # --------------------------------------------------------------------------
@@ -187,6 +297,7 @@ for acc_file in acc_files:
     trace_name = last_run_tag
     figname = f"Figures{SUFFIX}/FIG_IM_{last_run_tag}.pdf"
     figname2 = f"Figures{SUFFIX}/Tmatch_{last_run_tag}.pdf"
+    figname3 = f"Figures{SUFFIX}/TmatchRAW_{last_run_tag}.pdf"
     os.makedirs(f"Figures{SUFFIX}", exist_ok=True)
 
     print(f"\n{'='*60}")
@@ -206,10 +317,25 @@ for acc_file in acc_files:
                      starget=dso, freq_target=To)
 
     # Save baseline corrected matched acceleration
+    # npad = 0: the written array is already padding-free (the RUN file was
+    # read with pad_win=0), so the header must not declare any padding,
+    # otherwise every reader would strip the first samples again.
     dt_mtc_val = time_mtc[1] - time_mtc[0]
     corr_mtc_file = os.path.join(OUTPUT_DIR, f"Corr_{last_run_tag}.acc")
-    save_corrected_acc(time_mtc, acc_mtc, corr_mtc_file, delta_t=dt_mtc_val, npad=int(tpad_match/dt_mtc_val))
-    
+    save_corrected_acc(time_mtc, acc_mtc, corr_mtc_file, delta_t=dt_mtc_val, npad=0)
+
+    # --------------------------------------------------------------------------
+    # Displacement of the CORRECTED waveform by plain double integration
+    # (same computation as rank_displacement.py / mytools.read_wave:
+    #  vel = int(a dt), disp = int(v dt); no baseline re-applied)
+    # --------------------------------------------------------------------------
+    delta_dii = time_mtc[1] - time_mtc[0]
+    vel_dii = cumulative_trapezoid(acc_mtc) * delta_dii
+    spo_dii = cumulative_trapezoid(vel_dii) * delta_dii          # [cm]
+    pgd_dii = np.max(np.abs(spo_dii))
+    print(f"PGD from double integration of the corrected acc = {pgd_dii:.3f} cm"
+          f"   (final displacement = {spo_dii[-1]:+.3f} cm)")
+
     # --------------------------------------------------------------------------
     # Determine index from .rsp file (Scale TH Flag = 0 -> index 37)
     # --------------------------------------------------------------------------
@@ -343,12 +469,19 @@ for acc_file in acc_files:
     # Displacement
     ax2 = fig.add_subplot(gs[3, 0:2])
     ppr.plot_wave(ax2, time_mtc[:len(spo_mtc)], spo_mtc)
-    ax2.plot(time_seed_out[:len(spo_seed)], spo_seed, color='red', alpha=0.5 )
+    ax2.lines[-1].set_label('baseline corrected (spo_mtc)')
+    ax2.plot(time_seed_out[:len(spo_seed)], spo_seed, color='red', alpha=0.5,
+             label='seed (baseline non)')
+    ax2.plot(time_mtc[:len(spo_dii)], spo_dii, color='green', lw=1.5,
+             label='double integration of corrected acc')
     ppr.add_im(ax2, "PGD", pgd_mtc, 'cm', 0.65, 0.8)
+    ppr.add_im(ax2, "PGD dbl", pgd_dii, 'cm', 0.65, 0.62)
     ax2.set_ylabel(r'$Displacement [cm]$', fontsize=fsz)
     ax2.set_xlabel(r'$Time [s]$', fontsize=fsz)
-    ylim_spo = 1.2 * np.max(np.abs(spo_mtc))
+    ylim_spo = 1.2 * max(np.max(np.abs(spo_mtc)), np.max(np.abs(spo_dii)),
+                         np.max(np.abs(spo_seed)))
     ax2.set_ylim(-ylim_spo, ylim_spo)
+    ax2.legend(fontsize=13, loc='lower left', framealpha=0.9)
 
     # CAV
     ax3 = fig.add_subplot(gs[0, 2])
@@ -434,94 +567,74 @@ for acc_file in acc_files:
     print("Saved:", figname)
 
     # --------------------------------------------------------------------------
-    # FIGURE 2: Parameter comparison (seed vs matched vs prediction)
+    # FIGURE 2: parameter comparison on the CORR waveform
+    #           (= RUN{NUM_RUNS} after baseline correction, i.e. Corr_RUN*.acc)
     # --------------------------------------------------------------------------
-    fig2 = plt.figure(2, figsize=(16, 8))
-    gs1 = gridspec.GridSpec(4, 8)
-    gs1.update(left=0.07, right=0.98, top=0.92, bottom=0.12, wspace=0.9)
+    make_param_figure(
+        out_pdf=figname2,
+        title=(f"{last_run_tag}  —  CORR: RUN{NUM_RUNS} waveform with "
+               f"baseline correction"),
+        pga_pred=pga_pred, sig_pga=sig_pga,
+        pgv_pred=pgv_pred, sig_pgv=sig_pgv,
+        ari_pred=ari_pred, sig_ari=sig_ari,
+        husid_pred=husid_pred, sig_husid=sig_husid,
+        cav_pred=cav_pred, sig_cav=sig_cav,
+        pga_seed=pga_seed, pgv_seed=pgv_seed, BTari_seed=BTari_seed,
+        husid_seed=husid_seed, BTcav_seed=BTcav_seed,
+        time_seed=time_seed, aritime_seed=aritime_seed, acc_seed=acc_seed,
+        freq_seed=freq_seed, psa_seed=psa_seed,
+        pga=pga_mtc, pgv=pgv_mtc, BTari=BTari_mtc, husid=husid_mtc,
+        BTcav=BTcav_mtc,
+        time=time_mtc, aritime=aritime_mtc, acc=acc_mtc, vel=vel_mtc,
+        spo=spo_mtc, spo_dii=spo_dii,
+        freq=freq_mtc, psa=psa_mtc, To=To, dso=dso,
+    )
 
-    ax1 = fig2.add_subplot(gs1[0, 2:4])
+    # --------------------------------------------------------------------------
+    # FIGURE 3: same figure, but on the RUN{NUM_RUNS} waveform WITHOUT the
+    #           baseline correction (base='non': detrend + taper only, the same
+    #           treatment applied to the seed waveform)
+    # --------------------------------------------------------------------------
+    print(f"\n=== Re-processing RUN{NUM_RUNS} without baseline correction ===")
+    time_run, acc_run_raw, tpad_run, tr_run = \
+        tool.read_spectral_matched_RSPMATCH(acc_file, "Matched", pad_win=0)
 
-    print(figname2)
+    time_run, acc_run, vel_run, spo_run, fminu_run, fmaxu_run = \
+        tool.baseline(acc_run_raw, time_run, base='non', const=1/980)
 
-    plot_para(1, pga_pred, sig_pga, np.log10(pga_seed), np.log10(pga_mtc), ax1, 0)
-    plot_para(2, pgv_pred, sig_pgv, np.log10(pgv_seed), np.log10(pgv_mtc), ax1, 0)
-    plot_para(3, ari_pred, sig_ari, np.log10(BTari_seed), np.log10(BTari_mtc), ax1, 0)
-    plot_para(4, husid_pred, sig_husid, np.log10(husid_seed), np.log10(husid_mtc), ax1, 0)
-    plot_para(5, cav_pred, sig_cav, np.log10(BTcav_seed), np.log10(BTcav_mtc), ax1, 1)
-    print('PGA plotted', pga_pred, pga_seed, pga_mtc, np.log10(pga_mtc*980))
-    print('PGV plotted', pgv_pred, pgv_seed, pgv_mtc)
-    print('Arias plotted', ari_pred, BTari_seed, BTari_mtc)
-    print('Husid plotted', husid_pred, husid_seed, husid_mtc)
-    print('CAVbk plotted', cav_pred, BTcav_seed, BTcav_mtc)
+    pga_run = tool.pga()
+    pgv_run = tool.pgv()
+    pgd_run = tool.pgd()
 
-    ax1.set_xticks([1, 2, 3, 4, 5])
-    ax1.set_xticklabels(['PGA', 'PGV', 'Arias', 'Husid', 'CAVbk'])
-    ax1.set_ylabel('Log10 Par')
+    scav_run, scavtime_run, cav_run, cavtime_run, \
+        bcav_run, bcavtime_run, BTcav_run = tool.cav(unit='cm/s2')
 
-    # Arias intensity comparison
-    ax2 = fig2.add_subplot(gs1[0, 0:2])
-    ax2.plot(time_seed[:len(aritime_seed)],
-             aritime_seed * pga_mtc**2 / pga_seed**2, color='red')
-    ax2.plot(time_mtc[:len(aritime_mtc)], aritime_mtc[:len(time_mtc)], color='blue')
-    ax2.set_ylabel('Arias Intensity')
+    ari_run, aritime_run, husid_run, BTari_run = tool.arias(unit='cm/s2')
 
-    # Acceleration
-    ax3 = fig2.add_subplot(gs1[1, 0:5])
-    ax3.plot(time_mtc[:len(acc_mtc)], acc_mtc)    
-    ax3.plot(time_seed[:len(acc_seed)], acc_seed, color='k', alpha=0.5)
+    psa_run, psv_run, freq_run = tool.response(freq=To)
 
-    ax3.axhline(0, color='grey', lw=0.5)
-    ax3.set_ylabel(r'$Acc [cm/s^{2}]$')
+    delta_run = time_run[1] - time_run[0]
+    vel_dii_run = cumulative_trapezoid(acc_run) * delta_run
+    spo_dii_run = cumulative_trapezoid(vel_dii_run) * delta_run
+    print(f"PGD (RUN{NUM_RUNS}, no correction) = {np.max(np.abs(spo_run)):.3f} cm"
+          f"   double integration = {np.max(np.abs(spo_dii_run)):.3f} cm")
 
-    # Velocity
-    ax4 = fig2.add_subplot(gs1[2, 0:5])
-    ax4.plot(time_mtc[:len(vel_mtc)], vel_mtc)
-    ax4.axhline(0, color='grey', lw=0.5)
-    ax4.set_ylabel(r'$Vel [cm/s]$')
-
-    # Displacement
-    ax5 = fig2.add_subplot(gs1[3, 0:5])
-    ax5.plot(time_mtc[:len(spo_mtc)], spo_mtc)
-    ax5.axhline(0, color='grey', lw=0.5)
-    ax5.set_ylabel(r'$Disp [cm]$')
-    ax5.set_xlabel('Time [s]')
-
-    # Response spectra comparison
-    ax6 = fig2.add_subplot(gs1[2:4, 5:8])
-    ax6.loglog(To, dso, color='k')
-    ax6.loglog(To, dso * 0.80, ls='--', color='k')
-    ax6.loglog(To, dso * 1.20, ls='--', color='k')
-    ax6.loglog(freq_mtc, psa_mtc, color='blue')
-    ax6.loglog(freq_seed, psa_seed, color='red')
-    ax6.grid('both', color='grey', lw=0.2)
-    ax6.set_xlabel('Frequency [Hz]')
-    ax6.set_ylabel(r'$Spectral\ Amplitude\ [cm/s^{2}]$')
-
-    # Quality check traffic lights
-    ax7 = fig2.add_subplot(gs1[0:1, 5:8])
-
-    ari_norm = BTari_seed * pga_mtc**2 / pga_seed**2
-    AriCrit = np.abs(ari_norm - BTari_mtc) / BTari_mtc
-    ax7.scatter(1, 1, marker='o', color='red' if AriCrit > 0.2 else 'green')
-
-    ax7.scatter(2, 1, marker='o',
-                color='green' if (pga_pred - sig_pga <= np.log10(pga_mtc) <= pga_pred + sig_pga) else 'red')
-    ax7.scatter(3, 1, marker='o',
-                color='green' if (pgv_pred - sig_pgv <= np.log10(pgv_mtc) <= pgv_pred + sig_pgv) else 'red')
-    ax7.scatter(4, 1, marker='o',
-                color='green' if (ari_pred - 2 * sig_ari <= np.log10(BTari_mtc) <= ari_pred + 2 * sig_ari) else 'red')
-    ax7.scatter(5, 1, marker='o',
-                color='green' if (husid_pred - 2 * sig_husid <= np.log10(husid_mtc) <= husid_pred + 2 * sig_husid) else 'red')
-    ax7.scatter(6, 1, marker='o',
-                color='green' if (cav_pred - 2 * sig_cav <= np.log10(BTcav_mtc) <= cav_pred + 2 * sig_cav) else 'red')
-    ax7.scatter(7, 1, marker='o',
-                color='green' if np.max(np.abs(psa_mtc - dso) / dso) < 0.15 else 'red')
-
-    ax7.set_xticks([1, 2, 3, 4, 5, 6, 7])
-    ax7.set_xticklabels(['Diff-Arias', 'PGA', 'PGV', 'Arias', 'Husid', 'CAVbk', 'Spec_Tol'])
-    ax7.set_yticks([])
-
-    plt.savefig(figname2)
-    plt.close()
-    print("Saved:", figname2)
+    make_param_figure(
+        out_pdf=figname3,
+        title=(f"{last_run_tag}  —  RUN{NUM_RUNS}: raw waveform, NO baseline "
+               f"correction"),
+        pga_pred=pga_pred, sig_pga=sig_pga,
+        pgv_pred=pgv_pred, sig_pgv=sig_pgv,
+        ari_pred=ari_pred, sig_ari=sig_ari,
+        husid_pred=husid_pred, sig_husid=sig_husid,
+        cav_pred=cav_pred, sig_cav=sig_cav,
+        pga_seed=pga_seed, pgv_seed=pgv_seed, BTari_seed=BTari_seed,
+        husid_seed=husid_seed, BTcav_seed=BTcav_seed,
+        time_seed=time_seed, aritime_seed=aritime_seed, acc_seed=acc_seed,
+        freq_seed=freq_seed, psa_seed=psa_seed,
+        pga=pga_run, pgv=pgv_run, BTari=BTari_run, husid=husid_run,
+        BTcav=BTcav_run,
+        time=time_run, aritime=aritime_run, acc=acc_run, vel=vel_run,
+        spo=spo_run, spo_dii=spo_dii_run,
+        freq=freq_run, psa=psa_run, To=To, dso=dso,
+    )
