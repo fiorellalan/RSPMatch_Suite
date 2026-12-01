@@ -15,7 +15,9 @@ with explicit criteria at each stage:
    - Depth (km)               → from SCENARIO event
    - Epicentral distance (km) → from SCENARIO event
    - Vs30 (m/s)               → from SCENARIO
-   - Rake angle (°)           → from SCENARIO (mapped to faulting style)
+   - Rake angle (°)           → from SCENARIO (used only by
+                                --style-of-faulting auto; the faulting
+                                criterion is NOT applied by default)
 
 2. ESM FLATFILE QUERY CRITERIA (web service)
    -----------------------------------------
@@ -24,11 +26,23 @@ with explicit criteria at each stage:
      - Epicentral distance:     Epi_target ± (hyp_tol + depth)  [loose pre-filter]
      - Event depth:             depth_target + depth_offset  [asymmetric: -5/+10 km]
      - Vs30 window:             Vs30_target ± vs30_range  [tiered: ±200 → ±500 → None]
-     - Style of faulting:       mapped from rake  (SS / NF / TF / SS,NF,TF)
      - Quality class:           "BEST,GOOD"  (excludes poor-quality records)
      - Processing type:         "MP"  (manually processed waveforms only)
 
-   Secondary filter (client-side, after API response):
+   Style of faulting is NOT applied by default: no `style-of-faulting`
+   parameter is sent to ESM, so records of any focal mechanism are accepted.
+   It can be enabled explicitly with ``--style-of-faulting``, which accepts
+   an ESM code (``SS``, ``NF``, ``TF`` or a comma combination) or ``auto``
+   to derive it from the scenario rake angle.
+
+   Secondary filters (client-side, after API response):
+     - Moment magnitude:        records whose `mw` is blank/invalid are
+                                DISCARDED (they are never replaced by the
+                                target magnitude).  ESM applies
+                                min-magnitude / max-magnitude to its own
+                                preferred magnitude, NOT to `mw`, so with
+                                --strict-mw the tier magnitude window is
+                                enforced client-side on `mw` as well.
      - Hypocentral distance:    |R_hyp_record − R_hyp_scenario| ≤ hyp_tolerance
                                 [tiered: 10 → 20 → 30 km]
 
@@ -64,6 +78,15 @@ with explicit criteria at each stage:
    The top (max_seeds × 2) records are selected for download.
    This prioritises records closest to the target scenario in magnitude-distance space.
 
+   PER-EVENT DIVERSITY CAP (criterion):
+     - At most 3 station records may be used per event
+       (= 6 waveform files, since each record yields HNN + HNE).
+       Configurable with --max-per-event.
+     - RELAXED exactly like the Tier-4 magnitude widening: the cap is
+       enforced only while the tight search (Tiers 0–3, mag ±0.5) already
+       returns >= min_seeds records.  If the magnitude window had to be
+       widened to ±1.0 (Tier 4) or ±2.0 (Tier 5), the cap is dropped.
+
 5. WAVEFORM DOWNLOAD CRITERIA
    ---------------------------
    - Source:    ESM event-data service (DYNA ASCII format, ZIP)
@@ -71,6 +94,25 @@ with explicit criteria at each stage:
    - Vertical:  SKIPPED (HNZ / UD / Z components are discarded)
    - Format:    Converted from DYNA → PEER .acc format (units: g)
    - Archive:   Original DYNA files saved to Seed/{scenario_name}/
+
+5b. OPTIONAL SEED TRIMMING (--cut-seed)
+   -------------------------------------
+   When ``--cut-seed`` is given, every downloaded record is pre-processed
+   BEFORE scoring and before being written as seed:
+     - Arias intensity  IA(t) = (π/2g) ∫ a² dt  is computed on both
+       horizontal components (a in cm/s²);
+     - the strong-motion window spans from ``--arias-low`` % (default 0.1)
+       to ``--arias-high`` % (default 99) of the final IA, widened by
+       ``--cut-margin-pre`` seconds before (default 6 s) and
+       ``--cut-margin-post`` seconds after (default 3 s), each clipped to the
+       record when the requested margin is not available;
+     - the window is common to NS and EW (union of the two component
+       ranges) and both are then baseline-corrected with
+       ``signal_analysis.mytools.baseline()``;
+     - the shortened/corrected components replace the raw ones, so the
+       RotD50 scoring and the saved fileNNN_*.acc use them;
+     - one PNG per station pair (NS/EW columns × acc/vel/disp rows) overlays
+       the original and the cut signal in Figures{SUFFIX}/SeedCut/.
 
 6. ROTD50 SPECTRUM COMPUTATION
    -----------------------------
@@ -83,15 +125,24 @@ with explicit criteria at each stage:
 7. SPECTRAL MATCH SCORING (ranking against GMPE target)
    -----------------------------------------------------
    Each candidate's RotD50 spectrum is compared to the GMPE target using
-   WEIGHTED MEAN SQUARED PERCENTAGE ERROR (MSPE):
+   WEIGHTED MEAN SQUARED PERCENTAGE ERROR (MSPE).
 
-       MSPE = weighted_average( ((SA_rotd50 − SA_target) / SA_target)² ) × 100%
+   The spectrum is first normalised to the target's mean amplitude, so the
+   score measures SHAPE agreement independently of absolute level:
 
+       α = mean(SA_target) / mean(SA_rotd50)      [over the valid band]
+
+       MSPE_amp = weighted_average( ((α·SA_rotd50 − SA_target) / SA_target)² ) × 100%
+
+   Valid band:  0.5 ≤ f ≤ 33.0 Hz  AND  SA_target > 0
    Weights depend on frequency band:
      - [1.0, 10.0] Hz band:  weight = 3.0  (engineering-importance band)
      - Outside this band:     weight = 1.0
 
-   Final SCORE = max(0, 100 − MSPE)   (100 = perfect match)
+   Final SCORE = max(0, 100 − MSPE_amp)   (100 = perfect match)
+
+   The saved .acc files are themselves scaled by α, so their mean
+   amplitude level matches the target spectrum.
 
 8. CANDIDATE CAP + TOP-N SELECTION (final output)
    ----------------------------------------------
@@ -99,6 +150,7 @@ with explicit criteria at each stage:
      target in magnitude–distance space:
          proximity = |M_pair − M_target| + |R_hyp_pair − R_hyp_target| / 50
      with a deterministic (event, station) tie-break.
+     Pairs without a usable Mw are discarded and never enter the pool.
    - Those capped pairs are then sorted by ascending amplitude-matched
      MSPE (shape only); .acc files are amplitude-scaled by
      α = mean(Target)/mean(RotD50) so the average level matches the target
@@ -114,8 +166,16 @@ Workflow steps:
      if still insufficient, warn and continue with what is available
   4. Download processed waveforms from ESM event-data service (DYNA ASCII)
   5. Convert DYNA → PEER .acc format, preserving component info
+  5b. (optional --cut-seed) trim each record to the Arias --arias-low…
+     --arias-high window (+ --cut-margin-pre / --cut-margin-post seconds)
+     and baseline-correct it; the shortened/corrected record is the seed
+  5c. (optional --picker-cut, standalone) run the Anthony Lomax
+     FilterPicker5 C picker (ctypes) on every horizontal component of the
+     Seed/*/*.ASC records, cut around its picks (−pre … +post) and write
+     PEER .acc files, figures and picker_cut_windows.csv
   6. Compute RotD50 response spectrum for each station pair
-  7. Compare RotD50 with GMPE target spectrum → weighted MSPE ranking
+  7. Compare RotD50 with GMPE target spectrum → weighted, amplitude-matched
+     MSPE ranking (Score = max(0, 100 − MSPE_amp))
   8. Select the top station pairs, save to Seed/{scenario}_{gmpe}/
 
 Usage:
@@ -123,9 +183,58 @@ Usage:
   python download_seeds.py <config.json> --dry-run        # preview only
   python download_seeds.py <config.json> --plot           # with comparison figure
   python download_seeds.py <config.json> --min-seeds 30   # custom minimum
+  python download_seeds.py <config.json> --strict-mw      # enforce the tier
+                                                          # Mw window on `mw`
+                                                          # client-side
+  python download_seeds.py <config.json> \
+         --style-of-faulting auto        # opt-in focal-mechanism filter
+                                         # (default: not applied)
+  python download_seeds.py <config.json> --cut-seed
+                                         # trim every seed to its Arias
+                                         # window + baseline correction
+  python download_seeds.py <config.json> --cut-seed \
+         --arias-low 0.5 --arias-high 99.5 \
+         --cut-margin-pre 6 --cut-margin-post 3
+                                         # custom Arias bounds / margins
+                                         # (defaults: 6 s before, 3 s after)
+  python download_seeds.py <config.json> --cut-seed \
+         --cut-seed-method picker
+                                         # window from the Lomax
+                                         # FilterPicker5 C picker (ctypes)
+  python download_seeds.py --picker-cut   # standalone: read Seed/*/*.ASC,
+                                         # pick each HNN/HNE, write cut
+                                         # .acc + figures + a CSV table
+                                         # (no config, no network)
 
 Requires: numpy, scipy, requests
-Optional: matplotlib (for --plot)
+Optional: matplotlib (for --plot and the --cut-seed figures)
+
+Code layout
+===========
+The script is organised as a pipeline of small stage functions, each doing
+one job and sharing only the :class:`RunContext` (inputs + accumulated
+results).  ``main()`` is a thin orchestrator:
+
+  pure helpers      units_to_g_factor, is_moment_magnitude_field,
+                    frequency_weights, interpolate_to_target,
+                    compute_amplitude_matched_mspe,
+                    compute_response_spectrum, compute_rotd50
+  I/O helpers       read_peer_acc/write_peer_acc, read_target_spectrum,
+                    write_tgt_spectrum, write_metadata_csv, print_summary
+  ESM access        query_esm_flatfile, download_esm_waveform,
+                    parse_dyna_ascii, convert_esm_zip_to_peer
+  search policy     build_tiers, build_extreme_tier, params_from_tier,
+                    format_params_short, cap_per_event
+  stages            parse_args -> build_run_context -> [run_local_mode]
+                    -> search_esm -> select_records -> [print_dry_run]
+                    -> acquire_waveforms -> [cut_seeds]
+                    -> plot_magnitude_distance
+                    -> select_pairs -> score_pairs -> save_outputs
+                    -> save_rot50_spectra -> write_selection_report
+                    -> write_spectra_pdf -> plot_comparison
+  C picker          run_c_picker, picker_cut_window, parse_seed_asc,
+                    plot_picker_cut, picker_cut_seeds (--picker-cut)
+  orchestration     main()
 """
 
 #
@@ -147,6 +256,7 @@ Optional: matplotlib (for --plot)
 #
 
 import argparse
+import ctypes
 import csv
 import io
 import json
@@ -158,11 +268,12 @@ import sys
 import tempfile
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 import zipfile
 from collections import defaultdict
-from datetime import datetime
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 
@@ -193,6 +304,18 @@ MAX_SEEDS = 60
 # waveforms is lower than this threshold (i.e. fewer than 5 station pairs).
 LOW_COUNT_WAVEFORM_THRESHOLD = 10
 EXTREME_MAG_RANGE = 2.0   # magnitude widening (±) for the conditional tier
+
+# Per-event diversity criterion: at most MAX_RECORDS_PER_EVENT station
+# records from the same event may be used (= MAX_CHANNELS_PER_EVENT waveform
+# files, since each record contributes an HNN + HNE horizontal component).
+# Default 3 (6 files); override per run with --max-per-event.
+# The criterion is RELAXED exactly like the Tier-4 magnitude widening: it is
+# enforced only while the tight search (Tiers 0–3, mag_range = ±0.5) already
+# returns >= min_seeds records.  As soon as the magnitude window has to be
+# widened (Tier 4 ±1.0 / Tier 5 ±2.0), the cap is dropped.
+MAX_RECORDS_PER_EVENT = 3
+MAX_CHANNELS_PER_EVENT = MAX_RECORDS_PER_EVENT * 2   # 6 files (HNN + HNE)
+TIGHT_MAG_RANGE = 0.5     # mag_range used by Tiers 0–3 (magnitude NOT relaxed)
 ESM_FLATFILE_URL = "https://esm-db.eu/esmws/flatfile/1/query"
 ESM_EVENTDATA_URL = "https://esm-db.eu/esmws/eventdata/1/query"
 FREQ_MIN = 0.5   # Hz — minimum frequency for MAPE comparison
@@ -211,6 +334,104 @@ FREQ_BAND_HIGH   = 10.0  # Hz — upper bound of important band
 DOWNLOAD_MAX_ATTEMPTS = 3          # total attempts per ESM request
 DOWNLOAD_BACKOFF_BASE = 2.0        # seconds; doubles after each failed attempt
 DOWNLOAD_RETRY_STATUS = {429, 500, 502, 503, 504}
+
+
+def units_to_g_factor(units):
+    """Divisor that converts the declared ``UNITS`` value to g.
+
+    The DYNA header of every ESM waveform states its unit explicitly, e.g.
+    ``UNITS: cm/s^2``.  The rule is simply: if the unit is not g, convert it.
+    The comparison is made on the whole normalised string (``cm/s^2`` →
+    ``cm/s2``), so there is no substring ambiguity between cm/s² and m/s².
+
+    Parameters
+    ----------
+    units : str
+        Content of the ``UNITS`` field of the DYNA header.
+
+    Returns
+    -------
+    float
+        Divisor to apply to the samples: 980.665 for gal (cm/s²), 9.80665 for
+        m/s², 1.0 when the data are already in g (or when no unit is declared).
+    """
+    u = (units or "").strip().lower().replace("^", "").replace("\u00b2", "2").replace(" ", "")
+    if u in ("", "g"):
+        return 1.0              # already in g (or nothing declared)
+    if u in ("gal", "cm/s2", "cm/s/s"):
+        return 980.665          # 1 g = 980.665 gal
+    if u in ("m/s2", "m/s/s"):
+        return 9.80665          # 1 g = 9.80665 m/s²
+    print(f"  ⚠ unrecognised UNITS {units!r} — acceleration assumed to be in g")
+    return 1.0
+
+
+# Magnitude scales that are NOT the moment magnitude (rejected outright).
+_NON_MOMENT_MAG_SCALES = {
+    "ml", "ms", "ms7", "mb", "mbh", "md", "me", "mjma", "k",
+    "local", "surfacewave", "bodywave", "duration", "lg", "other",
+}
+# Scales that unambiguously mean moment magnitude.
+_MOMENT_MAG_SCALES = {
+    "mw", "mww", "mwc", "mwr", "mwb", "m", "moment", "momentmagnitude",
+}
+
+
+def is_moment_magnitude_field(key, value):
+    """Return True only when a DYNA header field holds the moment magnitude.
+
+    ESM DYNA headers may carry several magnitude scales, e.g.::
+
+        MAGNITUDE_W: 6.50 MW
+        MAGNITUDE_L: 6.30 ML
+
+    Only Mw is used for seed selection, so ``MAGNITUDE_L`` (and any other
+    non-moment scale) must be ignored.  A field qualifies when either:
+
+    * its *key* names the moment scale — ``MW``, ``MAGNITUDE_W``,
+      ``MAGNITUDE_MW``, ``MOMENT_MAGNITUDE`` — or
+    * the *value* declares the scale — ``MAGNITUDE: 6.50 MW``.
+
+    Fields whose key or declared scale names another scale (ML, MS, MB, MD,
+    ...) are rejected.
+
+    Parameters
+    ----------
+    key : str
+        Lowercase or mixed-case header key (e.g. ``"MAGNITUDE_W"``).
+    value : str
+        Raw header value (e.g. ``"6.50 MW"``).
+
+    Returns
+    -------
+    bool
+        True only for the moment-magnitude field.
+    """
+    k = (key or "").lower()
+    for ch in ("_", " ", "-", ".", ":"):
+        k = k.replace(ch, "")
+
+    tokens = (value or "").replace("=", " ").replace(",", " ").split()
+    scale = ""
+    if len(tokens) > 1:
+        scale = "".join(tokens[1:]).lower()
+        for ch in ("_", "-", "."):
+            scale = scale.replace(ch, "")
+
+    # An explicitly declared non-moment scale always wins (e.g. 6.5 ML)
+    if scale in _NON_MOMENT_MAG_SCALES:
+        return False
+    if scale in _MOMENT_MAG_SCALES:
+        return True
+
+    # Key-based decision when the value declares no recognised scale
+    if k.startswith("magnitude"):
+        suffix = k[len("magnitude"):]
+        # bare MAGNITUDE, or "MAGNITUDE (MW)"; or MAGNITUDE_W / MAGNITUDE_MW
+        return suffix in ("", "(mw)", "w", "mw")
+    if k in ("momentmagnitude", "moment"):
+        return True
+    return k in ("mw", "mww", "mwc", "mwr", "mwb")
 
 
 def frequency_weights(frequencies):
@@ -253,26 +474,6 @@ def interpolate_to_target(freq_from, spec_from, freq_to):
         return np.exp(np.interp(np.log(freq_to), np.log(freq_from), np.log(spec_from)))
     # Linear fallback
     return np.interp(freq_to, freq_from, spec_from)
-
-
-def weighted_mspe(rotd50_sa, target_amp_g, frequencies, valid_mask):
-    """
-    Compute weighted Mean Squared Percentage Error over the valid frequency range.
-
-    Parameters
-    ----------
-    rotd50_sa, target_amp_g : ndarray  — full-length arrays
-    frequencies             : ndarray  — corresponding frequencies (Hz)
-    valid_mask              : ndarray bool — mask of frequencies to include
-
-    Returns
-    -------
-    mspe : float  — weighted MSPE in percent
-    """
-    rel_err = ((rotd50_sa[valid_mask] - target_amp_g[valid_mask])
-               / target_amp_g[valid_mask]) ** 2
-    w = frequency_weights(frequencies[valid_mask])
-    return float(np.average(rel_err, weights=w) * 100.0)
 
 
 def compute_amplitude_matched_mspe(rotd50_sa, target_amp_g, frequencies, valid_mask):
@@ -359,8 +560,72 @@ def read_peer_acc(filepath):
 # Utility functions
 # ---------------------------------------------------------------------------
 
+def safe_float(value, default=0):
+    """Parse *value* as float, returning *default* for empty/invalid input.
+
+    ESM flatfile fields arrive as strings and are frequently blank, so every
+    numeric read from a record goes through this helper.
+    """
+    try:
+        return float(value) if value else default
+    except (ValueError, TypeError):
+        return default
+
+
+def record_mw(record):
+    """Moment magnitude of a flatfile record, or ``None`` if unusable.
+
+    The scenario magnitude window is enforced on this value, so a record with
+    a blank, non-numeric or non-positive ``mw`` cannot be ranked in
+    magnitude–distance space.  Such records are DISCARDED by the search and
+    must never inherit the target magnitude (which would make them look like
+    a perfect match).
+
+    Parameters
+    ----------
+    record : dict
+        One flatfile record (``mw`` may be blank, ``""``, ``None`` or NaN).
+
+    Returns
+    -------
+    float or None
+        The moment magnitude, or ``None`` when the record has no usable Mw.
+    """
+    mw = safe_float(record.get("mw"), default=None)
+    if mw is None or not math.isfinite(mw) or mw <= 0:
+        return None
+    return mw
+
+
+def pair_proximity(comps, mag, hyp):
+    """Composite M–R proximity of a station pair to the target scenario.
+
+    Lower = closer to the target::
+
+        |M_pair − M_target| + |R_hyp_pair − R_hyp_target| / 50
+
+    A 50 km distance mismatch therefore weighs as much as one magnitude unit.
+    """
+    p_ns = comps.get("HNN") or next(iter(comps.values()))
+    p_mag = p_ns.get("magnitude")
+    p_dist = p_ns.get("distance") or hyp
+    if p_mag is None or p_mag <= 0:
+        # No usable Mw: the pair is not comparable in magnitude space, so it
+        # must never outrank a pair with a real magnitude.
+        return float("inf")
+    return abs(p_mag - mag) + abs(p_dist - hyp) / 50.0
+
+
 def map_rake_to_faulting(rake):
-    """Map rake angle (°) to ESM style-of-faulting code(s)."""
+    """Map rake angle (°) to an ESM style-of-faulting code.
+
+    .. note::
+        The style of faulting is NOT a search criterion by default.  This
+        mapping is only used when the user explicitly requests
+        ``--style-of-faulting auto``; otherwise no ``style-of-faulting``
+        parameter is sent to the ESM flatfile service and records of any
+        focal mechanism are accepted.
+    """
     if rake is None or rake == "None":
         return "SS,NF,TF"
     r = float(rake)
@@ -371,6 +636,53 @@ def map_rake_to_faulting(rake):
     elif -150 <= r <= -30:
         return "NF"
     return "SS,NF,TF"
+
+
+# Style-of-faulting codes accepted by the ESM flatfile service.
+VALID_FAULTING_CODES = ("SS", "NF", "TF")
+
+
+def resolve_faulting_filter(option, rake):
+    """Resolve the optional ``--style-of-faulting`` value to an ESM code.
+
+    The criterion is OPT-IN: with no option (the default) nothing is
+    returned, so no ``style-of-faulting`` parameter is sent to ESM and
+    records of any focal mechanism are accepted.
+
+    Parameters
+    ----------
+    option : str or None
+        Raw command-line value.  ``None``, ``""`` and ``"none"`` all mean
+        "do not filter"; ``"auto"`` derives the code from the scenario rake
+        angle; ``"SS"``, ``"NF"``, ``"TF"`` or a comma combination thereof
+        (e.g. ``"SS,NF"``) are used verbatim.
+    rake : float or str or None
+        Scenario rake angle (°), used only when *option* is ``"auto"``.
+
+    Returns
+    -------
+    str or None
+        ESM style-of-faulting code(s), or ``None`` when the criterion is
+        not applied.
+    """
+    if option is None:
+        return None
+    raw = str(option).strip()
+    if raw == "" or raw.lower() in ("none", "no", "off"):
+        return None
+    if raw.lower() == "auto":
+        return map_rake_to_faulting(rake)
+
+    codes = [c.strip().upper() for c in raw.replace(";", ",").replace(" ", "").split(",") if c.strip()]
+    invalid = [c for c in codes if c not in VALID_FAULTING_CODES]
+    if not codes or invalid:
+        raise SystemExit(
+            f"  ❌ Invalid --style-of-faulting value {option!r}.\n"
+            f"     Use 'auto', 'none', or a comma combination of "
+            f"{', '.join(VALID_FAULTING_CODES)} (e.g. SS,NF).")
+    # Preserve the canonical order SS,NF,TF and drop duplicates
+    ordered = [c for c in VALID_FAULTING_CODES if c in codes]
+    return ",".join(ordered)
 
 
 def read_target_spectrum(filepath):
@@ -795,10 +1107,12 @@ def parse_dyna_ascii(content_bytes):
                     elif "unit" in kl:
                         metadata["units"] = val.strip()
                     elif "magnitude" in kl or "mw" in kl:
-                        # First valid non-zero magnitude in header order wins.
-                        # Once a magnitude is set, skip subsequent fields (e.g.
-                        # MAGNITUDE_L after MAGNITUDE_W) and reject 0 values.
-                        if metadata["magnitude"] is None:
+                        # ONLY the moment magnitude (MAGNITUDE_W / MW) is used.
+                        # Other scales (MAGNITUDE_L = ML, MS, MB, MD, ...) are
+                        # ignored even when they appear first in the header.
+                        # Zero values are rejected.
+                        if (metadata["magnitude"] is None
+                                and is_moment_magnitude_field(key, val)):
                             try:
                                 v = float(val.split()[0])
                                 if v != 0:
@@ -921,8 +1235,7 @@ def parse_dyna_ascii(content_bytes):
     }
 
 
-def convert_esm_zip_to_peer(zip_bytes, output_dir, station_prefix="", event_name="",
-                             progress_callback=None):
+def convert_esm_zip_to_peer(zip_bytes, output_dir, station_prefix="", event_name=""):
     """
     Extract ESM DYNA ZIP → write individual PEER .acc files.
 
@@ -969,14 +1282,9 @@ def convert_esm_zip_to_peer(zip_bytes, output_dir, station_prefix="", event_name
                 stn = station_prefix or parsed["station"]
                 dt = parsed["dt"]
 
-                # Convert to g if not already in g (PEER .acc format expects g)
-                units = parsed.get("units", "").lower().replace("^", "²").replace("gal", "cm/s²")
-                if "m/s²" in units or "m/s2" in units:
-                    factor = 9.80665  # 1 g in m/s²
-                elif "cm/s²" in units or "cm/s2" in units:
-                    factor =  980.665       # 1 g = 980 cm/s²
-                else:
-                    factor = 1.0      # already in g — no conversion
+                # Read the unit declared in the DYNA header and convert to g
+                # (PEER .acc expects g).  ESM writes UNITS: cm/s^2.
+                factor = units_to_g_factor(parsed.get("units", ""))
                 if factor != 1.0:
                     parsed["ns_data"] = parsed["ns_data"] / factor
                     parsed["ew_data"] = parsed["ew_data"] / factor
@@ -1110,7 +1418,7 @@ CSV_FIELDS = [
     "score", "rotd50_mape_pct",
     "score_amp", "mspe_amp_pct",
     "scale",
-    "pga_ns_cm_s2", "pga_ew_cm_s2",
+    "pga_ns_g", "pga_ew_g",
 ]
 
 
@@ -1135,8 +1443,7 @@ def print_summary(seeds_info, filepath=None):
            f"{'R_hyp':>6}  {'Vs30':>6}  "
            f"{'Score':>6}  {'MSPE%':>7}  "
            f"{'+Score':>6}  {'+MSPE%':>7}  "
-           f"{'α':>7}  {'θ°':>5}  "
-           f"{'PGA_NS':>8}  {'PGA_EW':>8}")
+           f"{'α':>7}  {'PGA_NS[g]':>9}  {'PGA_EW[g]':>9}")
     sep = "-" * len(hdr)
     lines.append(hdr)
     lines.append(sep)
@@ -1148,11 +1455,11 @@ def print_summary(seeds_info, filepath=None):
             f"{s['score']:>6.1f}  {s['rotd50_mape_pct']:>7.2f}  "
             f"{s['score_amp']:>6.1f}  {s['mspe_amp_pct']:>7.2f}  "
             f"{s['scale']:>7.4f}  "
-            f"{s['pga_ns_cm_s2']:>8.2f}  {s['pga_ew_cm_s2']:>8.2f}")
+            f"{s['pga_ns_g']:>9.4f}  {s['pga_ew_g']:>9.4f}")
     lines.append(sep)
     lines.append(f"Total: {len(seeds_info)} station pairs ({len(seeds_info)*2} waveform files)")
-    lines.append(f"Score = 100 − MSPE_amp  |  α = mean(Target)/mean(RotD50)")
-    lines.append(f"Ranked by Score (amplitude-weighted, shape only) — file001 = best shape match")
+    lines.append("Score = 100 − MSPE_amp  |  α = mean(Target)/mean(RotD50)")
+    lines.append("Ranked by Score (amplitude-weighted, shape only) — file001 = best shape match")
 
     # Always print to screen
     for line in lines:
@@ -1202,7 +1509,9 @@ def build_tiers(mag, depth, epi, vs30, faulting):
     Parameters
     ----------
     mag, depth, epi, vs30, faulting : float/str
-        Target scenario parameters from config.
+        Target scenario parameters from config.  ``faulting`` is accepted for
+        signature compatibility but is NOT a tier criterion: the style of
+        faulting is deliberately not imposed on the search.
     """
     return [
         {"label": "Initial search",
@@ -1252,10 +1561,14 @@ def params_from_tier(tier, mag, depth, epi, vs30, faulting):
     3. EVENT DEPTH RANGE      → min-event-depth / max-event-depth
                                (asymmetric: shallower limit = -5 km, deeper = +10 km)
     4. Vs30 RANGE             → min-vs30 / max-vs30  (may be omitted in wide tiers)
-    5. STYLE OF FAULTING      → style-of-faulting (mapped from rake)
-    6. QUALITY CLASS          → quality-class = "BEST,GOOD"
-    7. PROCESSING TYPE        → processing-type = "MP" (manually processed)
-    8. OUTPUT FORMAT          → output-format = "csv"
+    5. QUALITY CLASS          → quality-class = "BEST,GOOD"
+    6. PROCESSING TYPE        → processing-type = "MP" (manually processed)
+    7. OUTPUT FORMAT          → output-format = "csv"
+
+    STYLE OF FAULTING IS OPT-IN: `style-of-faulting` is sent ONLY when
+    ``faulting`` is a non-empty code string (i.e. the user passed
+    ``--style-of-faulting``).  By default ``faulting`` is ``None`` and no
+    focal-mechanism filter is applied.
 
     The hypocentral-distance filter is applied in Python after the
     query (epicentral distance is used as a loose pre-filter in the
@@ -1264,11 +1577,11 @@ def params_from_tier(tier, mag, depth, epi, vs30, faulting):
     # Loose epicentral pre-filter: enough to cover the hyp tolerance
     epi_extra = tier["hyp_tol"] + (depth or 0)
     p = {
-        "min-magnitude": str(max(mag - tier["mag_range"], 0)),
-        "max-magnitude": str(mag + tier["mag_range"]),
+        # round() avoids float artefacts such as 3.4000000000000004 in the URL
+        "min-magnitude": str(round(max(mag - tier["mag_range"], 0), 2)),
+        "max-magnitude": str(round(mag + tier["mag_range"], 2)),
         "min-epicentral-distance": str(max(epi - epi_extra, 0)),
         "max-epicentral-distance": str(epi + epi_extra),
-        "style-of-faulting": faulting,
         "quality-class": "BEST,GOOD",
         "processing-type": "MP",
         "output-format": "csv",
@@ -1279,6 +1592,10 @@ def params_from_tier(tier, mag, depth, epi, vs30, faulting):
             "vs30_m_s,rotd50_pga,quality_class,processing_type"
         ),
     }
+    # OPT-IN criterion: the focal mechanism is filtered only when explicitly
+    # requested (--style-of-faulting); by default `faulting` is None.
+    if faulting:
+        p["style-of-faulting"] = faulting
     if tier.get("vs30_range") is not None:
         p["min-vs30"] = str(max(vs30 - tier["vs30_range"], 0))
         p["max-vs30"] = str(vs30 + tier["vs30_range"])
@@ -1301,19 +1618,150 @@ def format_params_short(p):
             # Use shorter labels
             label = k.replace("min-", "").replace("max-", "").replace("-", " ")
             parts.append(f"{label}={v}")
+    if p.get("style-of-faulting"):
+        parts.append(f"style of faulting={p['style-of-faulting']}")
     return "  " + ", ".join(parts) if parts else "  (no distance/depth filters)"
 
 
+def cap_per_event(items, event_key, cap, total_limit=None, item_key=None):
+    """Select items in order, limiting how many may come from the same event.
+
+    Implements the per-event diversity criterion: at most *cap* records may
+    be taken from one event, so a single well-recorded earthquake cannot fill
+    the whole selection.  Items are assumed to be pre-sorted best-first, so
+    the kept ones are the highest-ranked per event.
+
+    Parameters
+    ----------
+    items : sequence
+        Pre-sorted candidates (best first).
+    event_key : callable
+        Returns the event identifier for a single item.
+    cap : int or None
+        Maximum number of items (or of distinct ``item_key`` values, see
+        below) per event.  ``None`` means the criterion is relaxed
+        (no per-event limit).
+    total_limit : int or None
+        Optional overall cap on the returned list length.
+    item_key : callable or None
+        When given, the cap counts *distinct item_key values* per event
+        instead of raw items.  Used with ``item_key=station`` on channel-level
+        flatfile records so that the limit applies to station records
+        (3 stations = 6 HNN/HNE files) and an event never yields a station
+        with only one of its two horizontal components kept.
+
+    Returns
+    -------
+    list
+        The selected items, preserving the original order.
+    """
+    if cap is None:
+        out = list(items)
+        return out[:total_limit] if total_limit is not None else out
+
+    out = []
+    counts = {}
+    groups = {}
+    for item in items:
+        ev = event_key(item)
+        if item_key is not None:
+            grp = groups.setdefault(ev, set())
+            ik = item_key(item)
+            if ik not in grp and len(grp) >= cap:
+                continue
+            grp.add(ik)
+        else:
+            if counts.get(ev, 0) >= cap:
+                continue
+            counts[ev] = counts.get(ev, 0) + 1
+        out.append(item)
+        if total_limit is not None and len(out) >= total_limit:
+            break
+    return out
+
+
 # ---------------------------------------------------------------------------
-# Main
+# Run configuration & shared state
 # ---------------------------------------------------------------------------
 
-def main():
+@dataclass
+class RunContext:
+    """Run inputs plus the results accumulated by each pipeline stage.
+
+    The stages never talk to each other directly: each one reads what it
+    needs from this object and stores its own output back onto it.  This
+    keeps :func:`main` free of I/O and of intermediate bookkeeping
+    variables, and makes every stage individually testable.
+    """
+
+    # ---- CLI / paths ----------------------------------------------------
+    args: argparse.Namespace
+    config_path: str
+    suffix: str
+    scenario_name: str
+    gmpe_code: str
+    input_dir: str
+    seed_scenario_dir: str
+    seed_gmpe_dir: str
+    target_fname: str
+    target_path: str
+    token_path: Optional[str]
+
+    # ---- scenario & target spectrum ------------------------------------
+    mag: float
+    depth: float
+    epi: float
+    vs30: float
+    rake: Any
+    faulting: Optional[str]   # None = style-of-faulting criterion not applied
+    hyp: float
+    target_freq: np.ndarray
+    target_amp_g: np.ndarray
+
+    # ---- selection budget (waveform files → station pairs) --------------
+    min_pairs: int
+    max_pairs: int
+
+    # ---- per-event diversity cap ---------------------------------------
+    max_per_event: int
+    max_chan_per_event: int
+    per_event_cap_active: bool = True
+    max_applied_mag_range: float = 0.0
+    # Enforce the tier magnitude window on the `mw` column (--strict-mw).
+    strict_mw: bool = False
+
+    # ---- search / download results -------------------------------------
+    all_records: List[Dict[str, Any]] = field(default_factory=list)
+    tier_results: List[Dict[str, Any]] = field(default_factory=list)
+    applied_tiers: List[Dict[str, Any]] = field(default_factory=list)
+    all_peer: List[Dict[str, Any]] = field(default_factory=list)
+
+    # ---- pair selection & scoring results ------------------------------
+    selected_stations: Dict[Any, Dict[str, Any]] = field(default_factory=dict)
+    scored_pairs: List[Dict[str, Any]] = field(default_factory=list)
+
+    # ---- final outputs --------------------------------------------------
+    best_pairs: List[Dict[str, Any]] = field(default_factory=list)
+    metadata_rows: List[Dict[str, Any]] = field(default_factory=list)
+
+    # ---- scratch grids & temporary download directory ------------------
+    score_freq: Optional[np.ndarray] = None
+    valid_mask: Optional[np.ndarray] = None
+    tmp: Optional[str] = None
+
+
+# ---------------------------------------------------------------------------
+# Pipeline stages
+# ---------------------------------------------------------------------------
+
+def parse_args(argv=None):
+    """Parse the command line (returns an ``argparse.Namespace``)."""
     parser = argparse.ArgumentParser(
         description="Download seed accelerograms from ESM and select best matches to GMPE target.\n"
                      "--min-seeds and --max-seeds refer to number of .acc waveform files (not station pairs)."
     )
-    parser.add_argument("config", help="Path to config JSON file")
+    parser.add_argument("config", nargs="?",
+                        help="Path to config JSON file (optional with --picker-cut)")
     parser.add_argument("--dry-run", action="store_true",
                         help="Only query — preview what would be downloaded")
     parser.add_argument("--local", action="store_true",
@@ -1323,19 +1771,132 @@ def main():
     parser.add_argument("--plot", action="store_true",
                         help="Generate SA comparison figure")
     parser.add_argument("--token-file", type=str, default=DEFAULT_TOKEN_PATH,
-                        help=f"Path to ESM token file (default: ~/.esmtoken)")
+                        help="Path to ESM token file (default: ~/.esmtoken)")
     parser.add_argument("--min-seeds", type=int, default=MIN_SEEDS,
                         help=f"Minimum number of .acc waveform files (default {MIN_SEEDS}, "
                              f"i.e. {MIN_SEEDS//2} station pairs)")
     parser.add_argument("--max-seeds", type=int, default=MAX_SEEDS,
                         help=f"Maximum number of .acc waveform files (default {MAX_SEEDS}, "
                              f"i.e. {MAX_SEEDS//2} station pairs)")
-    args = parser.parse_args()
+    parser.add_argument("--max-per-event", type=int, default=MAX_RECORDS_PER_EVENT,
+                        help=f"Maximum station records (pairs) used per event "
+                             f"(default {MAX_RECORDS_PER_EVENT} → {MAX_CHANNELS_PER_EVENT} files). "
+                             f"Ignored when the magnitude tier is widened.")
+    parser.add_argument("--strict-mw", action="store_true",
+                        help="Enforce the tier magnitude window on the `mw` column "
+                             "client-side. ESM applies min-magnitude/max-magnitude "
+                             "to its preferred magnitude, not to `mw`, so without "
+                             "this flag records whose `mw` lies far outside the "
+                             "intended window are still accepted. Records without "
+                             "a usable `mw` are always discarded.")
+    parser.add_argument("--style-of-faulting", type=str, default=None,
+                        metavar="CODES",
+                        help="OPT-IN style-of-faulting filter sent to ESM. "
+                             "Accepts SS, NF, TF or a comma combination "
+                             "(e.g. SS,NF), or 'auto' to derive it from the "
+                             "config rake angle. Default: not applied "
+                             "(records of any focal mechanism are accepted).")
+    parser.add_argument("--cut-seed", action="store_true",
+                        help="Trim every downloaded seed to its strong-motion "
+                             "window (Arias intensity between --arias-low and "
+                             "--arias-high, extended by --cut-margin-pre / "
+                             "--cut-margin-post seconds) and apply the "
+                             "baseline correction before the RotD50 scoring "
+                             "and before writing the .acc files. A comparison "
+                             "figure is saved per pair.")
+    parser.add_argument("--arias-low", type=float, default=0.1, metavar="PCT",
+                        help="Lower Arias-intensity bound, in percent of the "
+                             "final value, used by --cut-seed (default 0.1).")
+    parser.add_argument("--arias-high", type=float, default=99.0, metavar="PCT",
+                        help="Upper Arias-intensity bound, in percent of the "
+                             "final value, used by --cut-seed (default 99).")
+    parser.add_argument("--cut-margin-pre", type=float, default=6.0,
+                        metavar="SEC",
+                        help="Margin [s] added BEFORE the Arias window, "
+                             "clipped to the record when not available "
+                             "(default 6.0).")
+    parser.add_argument("--cut-margin-post", type=float, default=3.0,
+                        metavar="SEC",
+                        help="Margin [s] added AFTER the Arias window, "
+                             "clipped to the record when not available "
+                             "(default 3.0).")
+    parser.add_argument("--cut-margin", type=float, default=None,
+                        metavar="SEC",
+                        help="[legacy] single margin used both before and "
+                             "after the Arias window; when given it overrides "
+                             "--cut-margin-pre/--cut-margin-post.")
+    parser.add_argument("--cut-seed-method", choices=("arias", "picker"),
+                        default="arias",
+                        help="How --cut-seed identifies the window: 'arias' "
+                             "(--arias-low/--arias-high, default) or 'picker' "
+                             "(Lomax FilterPicker5 C picker via ctypes).")
 
+    # ---- C picker (FilterPicker5) cut windows --------------------------
+    picker = parser.add_argument_group(
+        "C picker cut windows",
+        "Identify cut windows on existing Seed/*/*.ASC records with the "
+        "Lomax FilterPicker5 picker (build it first: ./build_picker_lib.sh).")
+    picker.add_argument("--picker-cut", action="store_true",
+                        help="Standalone mode: read Seed/*/*.ASC, pick each "
+                             "horizontal component with FilterPicker5, and "
+                             "write cut .acc files + figures + a CSV table. "
+                             "The positional config is not needed.")
+    picker.add_argument("--seed-root", default="Seed", metavar="DIR",
+                        help="Root holding the tier folders (default: Seed, "
+                             "falling back to ../Seed).")
+    picker.add_argument("--picker-lib", default=None, metavar="PATH",
+                        help="Path to libpicker.{dylib,so} "
+                             "(default: $PICKER_LIB or src/libpicker.*).")
+    picker.add_argument("--pick-pre", type=float, default=5.0, metavar="SEC",
+                        help="Seconds kept before the earliest pick (default 5).")
+    picker.add_argument("--pick-post", type=float, default=5.0, metavar="SEC",
+                        help="Seconds kept after the latest pick (default 5).")
+    picker.add_argument("--pick-min-duration", type=float, default=10.0,
+                        metavar="SEC",
+                        help="Minimum window length [s] (default 10).")
+    picker.add_argument("--pick-threshold1", type=float, default=10.0,
+                        metavar="X",
+                        help="FilterPicker5 threshold1 (default 10).")
+    picker.add_argument("--pick-threshold2", type=float, default=10.0,
+                        metavar="X",
+                        help="FilterPicker5 threshold2 (default 10).")
+    picker.add_argument("--pick-filter-window", type=float, default=None,
+                        metavar="SEC",
+                        help="FilterPicker5 filterWindow (default 300·dt).")
+    picker.add_argument("--pick-long-term-window", type=float, default=None,
+                        metavar="SEC",
+                        help="FilterPicker5 longTermWindow (default 500·dt).")
+    picker.add_argument("--pick-tupevt", type=float, default=None,
+                        metavar="SEC",
+                        help="FilterPicker5 tUpEvent (default 20·dt).")
+    picker.add_argument("--pick-fallback", choices=("arias", "whole", "skip"),
+                        default="arias",
+                        help="Window rule for components with no pick "
+                             "(default: arias).")
+    picker.add_argument("--pick-limit", type=int, default=0, metavar="N",
+                        help="Process at most N NS/EW pairs per tier "
+                             "(0 = all).")
+    picker.add_argument("--no-picker-figures", action="store_true",
+                        help="Do not write the per-pair acc/vel/disp figures.")
+    return parser.parse_args(argv)
+
+
+def build_run_context(args):
+    """STEP 1 — read the config, resolve every path and load the target spectrum.
+
+    Returns
+    -------
+    RunContext
+        Fully populated context (all paths created, target spectrum loaded).
+    """
     # Resolve token: use default path only if the file actually exists
     token_path = args.token_file
     if not os.path.exists(token_path):
         token_path = None
+
+    # Per-event diversity cap values for this run (CLI override of the constant)
+    max_per_event = max(1, args.max_per_event)
+    max_chan_per_event = max_per_event * 2
 
     # ==================================================================
     #  STEP 1 — Parse config & read target spectrum
@@ -1347,14 +1908,13 @@ def main():
     if not os.path.exists(args.config):
         print(f"  ❌ Config not found: {args.config}")
         sys.exit(1)
-
     with open(args.config) as f:
         config = json.load(f)
 
     suffix = config.get("SUFFIX", "")
     input_dir = f"Input{suffix}"
     # Extract scenario name and GMPE code from suffix
-    # e.g. _HF_SMS_Ab2014 → scenario="HF_SMS", gmpe_code="Ab2014"
+    # e.g. _Ab2014 → scenario="SCEN", gmpe_code="Ab2014"
     _suffix_parts = suffix.lstrip("_").split("_")
     if len(_suffix_parts) > 1:
         scenario_name = "_".join(_suffix_parts[:-1])
@@ -1381,12 +1941,17 @@ def main():
     epi = float(ev.get("Epi", 0))
     vs30 = float(scenario.get("Vs30", 800))
     rake = scenario.get("rake")
-    faulting = map_rake_to_faulting(rake)
+    # Style of faulting is OPT-IN: no focal-mechanism filter unless the user
+    # passes --style-of-faulting.
+    faulting = resolve_faulting_filter(args.style_of_faulting, rake)
     # Hypocentral distance of the scenario
     scenario_hyp = math.sqrt(epi**2 + depth**2)
 
+    faulting_desc = (f"style-of-faulting filter: {faulting}" if faulting
+                     else "style-of-faulting NOT applied")
     print(f"  Scenario:  M{mag}  depth={depth} km  Epi={epi} km  "
-          f"R_hyp={scenario_hyp:.1f} km  Vs30={vs30}  rake={rake} → {faulting}")
+          f"R_hyp={scenario_hyp:.1f} km  Vs30={vs30}  rake={rake}  "
+          f"({faulting_desc})")
     print(f"  Config:    {os.path.basename(args.config)}")
     print(f"  Target:    {target_path}")
     print(f"  Waveforms: {input_dir}/  (inputs for rspm09)")
@@ -1418,140 +1983,186 @@ def main():
     print(f"  Target: {args.min_seeds}–{args.max_seeds} waveform files "
           f"= {min_pairs}–{max_pairs} station pairs (HNN+HNE)")
 
-    # ==================================================================
-    #  LOCAL MODE — read existing .acc files from Input directory
-    # ==================================================================
-    if args.local:
-        print("─" * 70)
-        print("LOCAL MODE ── Read existing seeds from GMPE output directory")
-        print("─" * 70)
+    return RunContext(
+        args=args,
+        config_path=args.config,
+        suffix=suffix,
+        scenario_name=scenario_name,
+        gmpe_code=gmpe_code,
+        input_dir=input_dir,
+        seed_scenario_dir=seed_scenario_dir,
+        seed_gmpe_dir=seed_gmpe_dir,
+        target_fname=target_fname,
+        target_path=target_path,
+        token_path=token_path,
+        mag=mag,
+        depth=depth,
+        epi=epi,
+        vs30=vs30,
+        rake=rake,
+        faulting=faulting,
+        hyp=scenario_hyp,
+        target_freq=target_freq,
+        target_amp_g=target_amp_g,
+        min_pairs=min_pairs,
+        max_pairs=max_pairs,
+        strict_mw=args.strict_mw,
+        max_per_event=max_per_event,
+        max_chan_per_event=max_chan_per_event,
+    )
 
-        acc_files = sorted([f for f in os.listdir(seed_gmpe_dir)
-                            if f.startswith("file") and f.endswith(".acc")])
-        if not acc_files:
-            print(f"  ❌ No file*.acc found in '{seed_gmpe_dir}/'")
+
+def run_local_mode(ctx):
+    """LOCAL MODE — re-score the .acc files already present in the Seed dir.
+
+    No network access: the seeds written by a previous run are read back,
+    their RotD50 spectra recomputed and compared with the target spectrum.
+    """
+    args = ctx.args
+    mag, vs30 = ctx.mag, ctx.vs30
+    input_dir, seed_gmpe_dir = ctx.input_dir, ctx.seed_gmpe_dir
+    target_freq, target_amp_g = ctx.target_freq, ctx.target_amp_g
+    min_pairs, max_pairs = ctx.min_pairs, ctx.max_pairs
+
+    print("─" * 70)
+    print("LOCAL MODE ── Read existing seeds from GMPE output directory")
+    print("─" * 70)
+
+    acc_files = sorted([f for f in os.listdir(seed_gmpe_dir)
+                        if f.startswith("file") and f.endswith(".acc")])
+    if not acc_files:
+        print(f"  ❌ No file*.acc found in '{seed_gmpe_dir}/'")
+        sys.exit(1)
+    print(f"  Found {len(acc_files)} seed files in '{seed_gmpe_dir}/'")
+
+    local_seeds = {}
+    for fname in acc_files:
+        fpath = os.path.join(seed_gmpe_dir, fname)
+        try:
+            _t, acc_arr, meta = read_peer_acc(fpath)
+        except Exception as e:
+            print(f"  ⚠ Skipping {fname}: {e}")
+            continue
+        stem = os.path.splitext(fname)[0]
+        parts = stem.split("_")
+        if len(parts) >= 3:
+            station = parts[-2]
+            channel = parts[-1]
+        else:
+            print(f"  ⚠ Cannot parse station/channel from {fname}")
+            continue
+        key = (meta["event_name"], station)
+        if key not in local_seeds:
+            local_seeds[key] = {"event_name": meta["event_name"],
+                                "station": station, "dt": meta["dt"]}
+        local_seeds[key][channel] = {"acc": acc_arr, "dt": meta["dt"],
+                                     "pga": float(np.max(np.abs(acc_arr)))}
+
+    local_pairs = []
+    n_candidates = len(local_seeds)
+    print(f"  Scoring {n_candidates} station pairs...")
+    for pidx, (key, data) in enumerate(local_seeds.items()):
+        if "HNN" not in data or "HNE" not in data:
+            continue
+        p_ns, p_ew = data["HNN"], data["HNE"]
+        if abs(p_ns["dt"] - p_ew["dt"]) > 1e-6 or len(p_ns["acc"]) != len(p_ew["acc"]):
+            continue
+        # full_output=False → skip sa_ns/sa_ew (not needed for scoring or .tgt)
+        rotd50_sa, _, _ = compute_rotd50(
+            p_ns["acc"], p_ew["acc"], p_ns["dt"], target_freq, damping=5,
+            full_output=False)
+        # Ensure RotD50 is on the exact target GMPE frequency grid
+        rotd50_sa = interpolate_to_target(target_freq, rotd50_sa, target_freq)
+        valid = (target_freq >= FREQ_MIN) & (target_freq <= FREQ_MAX) & (target_amp_g > 0)
+        if np.sum(valid) == 0:
+            continue
+        # Amplitude-matched MSPE (shape only) — weighted score
+        mspe_amp, scale, scaled_sa = compute_amplitude_matched_mspe(
+            rotd50_sa, target_amp_g, target_freq, valid)
+        score_amp = max(0, 100.0 - mspe_amp)
+        print(f"  [{pidx+1:>3}/{n_candidates}] {data['station']:<12s}  "
+              f"MSPE_amp={mspe_amp:>8.4f}%  Score={score_amp:>6.1f}  "
+              f"(α={scale:.4f})")
+        local_pairs.append({
+            "event_name": data["event_name"], "station": data["station"],
+            "magnitude": mag, "distance": 0, "vs30_val": vs30,
+            "pga_ns": round(p_ns["pga"], 2), "pga_ew": round(p_ew["pga"], 2),
+            "rotd50_mape": mspe_amp,
+            "rotd50_sa": rotd50_sa,       # store for .tgt export
+            "mspe_amp": mspe_amp,
+            "scale": scale,
+            "scaled_sa": scaled_sa,
+        })
+
+    # Sort by amplitude-matched MSPE (shape agreement)
+    local_pairs.sort(key=lambda x: x["mspe_amp"])
+    if len(local_pairs) < min_pairs:
+        if len(local_pairs) == 0:
+            print("\n  ❌ No complete station pairs found. Aborting.")
             sys.exit(1)
-        print(f"  Found {len(acc_files)} seed files in '{seed_gmpe_dir}/'")
+        print(f"\n  ⚠ Only {len(local_pairs)} complete pairs ({len(local_pairs)*2} waveforms). "
+              f"Requested minimum was {min_pairs} pairs ({args.min_seeds} waveforms).")
+        print(f"     → Continuing with {len(local_pairs)} pair(s) that were found.")
+    print(f"  Found {len(local_pairs)} station pairs ({len(local_pairs)*2} waveforms)")
+    print(f"  MSPE_amp range: [{local_pairs[0]['rotd50_mape']:.2f}% "
+          f"– {local_pairs[-1]['rotd50_mape']:.2f}%]")
 
-        local_seeds = {}
-        for fname in acc_files:
-            fpath = os.path.join(seed_gmpe_dir, fname)
-            try:
-                _t, acc_arr, meta = read_peer_acc(fpath)
-            except Exception as e:
-                print(f"  ⚠ Skipping {fname}: {e}")
-                continue
-            stem = os.path.splitext(fname)[0]
-            parts = stem.split("_")
-            if len(parts) >= 3:
-                station = parts[-2]
-                channel = parts[-1]
-            else:
-                print(f"  ⚠ Cannot parse station/channel from {fname}")
-                continue
-            key = (meta["event_name"], station)
-            if key not in local_seeds:
-                local_seeds[key] = {"event_name": meta["event_name"],
-                                    "station": station, "dt": meta["dt"]}
-            local_seeds[key][channel] = {"acc": acc_arr, "dt": meta["dt"],
-                                         "pga": float(np.max(np.abs(acc_arr)))}
+    meta_rows = []
+    for pidx, pair in enumerate(local_pairs):
+        meta_rows.append({
+            "pair_number": f"P{pidx+1:03d}", "file_ns": "", "file_ew": "",
+            "event_name": pair["event_name"], "station": pair["station"],
+            "magnitude": pair["magnitude"], "distance_km": 0,
+            "vs30": round(pair["vs30_val"]),
+            "score": round(max(0, 100.0 - pair["rotd50_mape"]), 1),
+            "rotd50_mape_pct": round(pair["rotd50_mape"], 2),
+            "score_amp": round(max(0, 100.0 - pair.get("mspe_amp", 0)), 1),
+            "mspe_amp_pct": round(pair.get("mspe_amp", 0), 2),
+            "scale": round(pair.get("scale", 1.0), 4),
+            "pga_ns_g": pair["pga_ns"], "pga_ew_g": pair["pga_ew"],
+        })
 
-        local_pairs = []
-        n_candidates = len(local_seeds)
-        print(f"  Scoring {n_candidates} station pairs...")
-        for pidx, (key, data) in enumerate(local_seeds.items()):
-            if "HNN" not in data or "HNE" not in data:
-                continue
-            p_ns, p_ew = data["HNN"], data["HNE"]
-            if abs(p_ns["dt"] - p_ew["dt"]) > 1e-6 or len(p_ns["acc"]) != len(p_ew["acc"]):
-                continue
-            # full_output=False → skip sa_ns/sa_ew (not needed for scoring or .tgt)
-            rotd50_sa, _, _ = compute_rotd50(
-                p_ns["acc"], p_ew["acc"], p_ns["dt"], target_freq, damping=5,
-                full_output=False)
-            # Ensure RotD50 is on the exact target GMPE frequency grid
-            rotd50_sa = interpolate_to_target(target_freq, rotd50_sa, target_freq)
-            valid = (target_freq >= FREQ_MIN) & (target_freq <= FREQ_MAX) & (target_amp_g > 0)
-            if np.sum(valid) == 0:
-                continue
-            # Amplitude-matched MSPE (shape only) — weighted score
-            mspe_amp, scale, scaled_sa = compute_amplitude_matched_mspe(
-                rotd50_sa, target_amp_g, target_freq, valid)
-            score_amp = max(0, 100.0 - mspe_amp)
-            print(f"  [{pidx+1:>3}/{n_candidates}] {data['station']:<12s}  "
-                  f"MSPE_amp={mspe_amp:>8.4f}%  Score={score_amp:>6.1f}  "
-                  f"(α={scale:.4f})")
-            local_pairs.append({
-                "event_name": data["event_name"], "station": data["station"],
-                "magnitude": mag, "distance": 0, "vs30_val": vs30,
-                "pga_ns": round(p_ns["pga"], 2), "pga_ew": round(p_ew["pga"], 2),
-                "rotd50_mape": mspe_amp,
-                "rotd50_sa": rotd50_sa,       # store for .tgt export
-                "mspe_amp": mspe_amp,
-                "scale": scale,
-                "scaled_sa": scaled_sa,
-            })
+    # Metadata + comparison → Seed/{scenario}_{gmpe}/ (analysis outputs)
+    write_metadata_csv(os.path.join(seed_gmpe_dir, "seeds_metadata.csv"), meta_rows)
+    print_summary(meta_rows, filepath=os.path.join(seed_gmpe_dir, "seeds_comparison.txt"))
 
-        # Sort by amplitude-matched MSPE (shape agreement)
-        local_pairs.sort(key=lambda x: x["mspe_amp"])
-        if len(local_pairs) < min_pairs:
-            if len(local_pairs) == 0:
-                print(f"\n  ❌ No complete station pairs found. Aborting.")
-                sys.exit(1)
-            print(f"\n  ⚠ Only {len(local_pairs)} complete pairs ({len(local_pairs)*2} waveforms). "
-                  f"Requested minimum was {min_pairs} pairs ({args.min_seeds} waveforms).")
-            print(f"     → Continuing with {len(local_pairs)} pair(s) that were found.")
-        print(f"  Found {len(local_pairs)} station pairs ({len(local_pairs)*2} waveforms)")
-        print(f"  MSPE_amp range: [{local_pairs[0]['rotd50_mape']:.2f}% "
-              f"– {local_pairs[-1]['rotd50_mape']:.2f}%]")
+    # Save RotD50 spectra as .tgt files (only for top N pairs)
+    n_pairs_save = min(max_pairs, len(local_pairs))
+    print("── Saving RotD50 spectra in .tgt format ──")
+    for pair in local_pairs[:n_pairs_save]:
+        stn = pair["station"]
+        tgt_name = f"rot50_{stn}.tgt"
+        tgt_path = os.path.join(seed_gmpe_dir, tgt_name)
+        write_tgt_spectrum(tgt_path, stn, target_freq, pair["rotd50_sa"], damping=5)
+        print(f"  ✓ {tgt_name}  (MSPE_amp={pair['rotd50_mape']:.2f}%)")
+    print(f"  → {n_pairs_save} RotD50 .tgt files saved to '{seed_gmpe_dir}/'")
 
-        meta_rows = []
-        for pidx, pair in enumerate(local_pairs):
-            meta_rows.append({
-                "pair_number": f"P{pidx+1:03d}", "file_ns": "", "file_ew": "",
-                "event_name": pair["event_name"], "station": pair["station"],
-                "magnitude": pair["magnitude"], "distance_km": 0,
-                "vs30": round(pair["vs30_val"]),
-                "score": round(max(0, 100.0 - pair["rotd50_mape"]), 1),
-                "rotd50_mape_pct": round(pair["rotd50_mape"], 2),
-                "score_amp": round(max(0, 100.0 - pair.get("mspe_amp", 0)), 1),
-                "mspe_amp_pct": round(pair.get("mspe_amp", 0), 2),
-                "scale": round(pair.get("scale", 1.0), 4),
-                "pga_ns_cm_s2": pair["pga_ns"], "pga_ew_cm_s2": pair["pga_ew"],
-            })
+    print(f"\n  ✅ {len(local_pairs)} pairs ({len(local_pairs)*2} waveforms) "
+          f"analysed (Input: {input_dir}/, analysis: {seed_gmpe_dir}/)")
 
-        # Metadata + comparison → Seed/{scenario}_{gmpe}/ (analysis outputs)
-        write_metadata_csv(os.path.join(seed_gmpe_dir, "seeds_metadata.csv"), meta_rows)
-        print_summary(meta_rows, filepath=os.path.join(seed_gmpe_dir, "seeds_comparison.txt"))
 
-        # Save RotD50 spectra as .tgt files (only for top N pairs)
-        n_pairs_save = min(max_pairs, len(local_pairs))
-        print("── Saving RotD50 spectra in .tgt format ──")
-        for pair in local_pairs[:n_pairs_save]:
-            stn = pair["station"]
-            tgt_name = f"rot50_{stn}.tgt"
-            tgt_path = os.path.join(seed_gmpe_dir, tgt_name)
-            write_tgt_spectrum(tgt_path, stn, target_freq, pair["rotd50_sa"], damping=5)
-            print(f"  ✓ {tgt_name}  (MSPE_amp={pair['rotd50_mape']:.2f}%)")
-        print(f"  → {n_pairs_save} RotD50 .tgt files saved to '{seed_gmpe_dir}/'")
+def search_esm(ctx):
+    """STEP 2–3 — query the ESM flatfile, broadening the window until enough records.
 
-        print(f"\n  ✅ {len(local_pairs)} pairs ({len(local_pairs)*2} waveforms) "
-              f"analysed (Input: {input_dir}/, analysis: {seed_gmpe_dir}/)")
-        return
+    The per-event diversity cap is decided here as well, because its
+    activation depends on whether the magnitude window had to be widened.
+    """
+    args = ctx.args
+    mag, depth, epi = ctx.mag, ctx.depth, ctx.epi
+    vs30, faulting, scenario_hyp = ctx.vs30, ctx.faulting, ctx.hyp
+    min_pairs = ctx.min_pairs
+    max_per_event, max_chan_per_event = ctx.max_per_event, ctx.max_chan_per_event
+    seed_gmpe_dir = ctx.seed_gmpe_dir
+    strict_mw = ctx.strict_mw
 
-    # ==================================================================
-    #  STEP 2–3 — Query ESM flatfile with broadening
-    # ==================================================================
     print("─" * 70)
     print("STEP 2–3 ── Query ESM flatfile (broadening if needed)")
     print("─" * 70)
-
-    def safe_float(v, default=0):
-        """Safely parse a string to float, returning *default* on failure."""
-        try:
-            return float(v) if v else default
-        except (ValueError, TypeError):
-            return default
+    if strict_mw:
+        print("  🔒 Strict Mw mode: the tier magnitude window is enforced on "
+              "`mw` client-side")
+        print("     (ESM applies min/max-magnitude to its preferred magnitude, "
+              "not to `mw`)")
 
     tiers = build_tiers(mag, depth, epi, vs30, faulting)
     all_records = []      # accumulated across tiers with _tier label
@@ -1585,13 +2196,32 @@ def main():
         # physically meaningful distance metric for ground-motion.
         # ------------------------------------------------------------------
         hyp_tol = tier["hyp_tol"]
+        mag_lo = mag - tier["mag_range"]
+        mag_hi = mag + tier["mag_range"]
         filtered = []
+        n_no_mw = 0
+        n_out_mw = 0
         for r in records:
+            # CRITERION: the moment magnitude is MANDATORY.  Records with a
+            # blank/invalid `mw` are discarded here and never reach the
+            # ranking (no substitution with the target magnitude).
+            mw = record_mw(r)
+            if mw is None:
+                n_no_mw += 1
+                continue
+            # OPTIONAL CRITERION (--strict-mw): the tier magnitude window must
+            # hold for `mw` itself.  ESM applies min-magnitude/max-magnitude to
+            # its own preferred magnitude, not to `mw`, so without this check
+            # records well outside the intended window would still be accepted.
+            if strict_mw and not (mag_lo <= mw <= mag_hi):
+                n_out_mw += 1
+                continue
             rhyp = safe_float(r.get("hyp_dist"), default=None)
             if rhyp is not None and abs(rhyp - scenario_hyp) <= hyp_tol:
                 # Tag each record with the tier it came from (for tiered scoring)
                 r["_tier"] = tier_idx
                 r["_tier_label"] = tier["label"]
+                r["_mw"] = mw
                 filtered.append(r)
 
         # Avoid duplicates: only add records whose (esm_event_id, station_code) are new
@@ -1605,11 +2235,20 @@ def main():
                 all_records.append(r)
                 n_new += 1
 
-        print(f"  → {len(filtered)} channel records within R_hyp={scenario_hyp:.0f}±{hyp_tol} km"
-              f"  ({n_new} new, accumulated {len(all_records)})")
+        msg = (f"  → {len(filtered)} channel records within "
+               f"R_hyp={scenario_hyp:.0f}±{hyp_tol} km"
+               f"  ({n_new} new, accumulated {len(all_records)})")
+        if n_no_mw:
+            msg += f"  [{n_no_mw} without Mw discarded]"
+        if n_out_mw:
+            msg += (f"  [{n_out_mw} with Mw outside "
+                    f"{mag_lo:.2f}–{mag_hi:.2f} discarded]")
+        print(msg)
 
         tier_results.append({"label": tier["label"], "params": params,
                             "n_raw": len(records), "n_filtered": len(filtered),
+                            "n_no_mw": n_no_mw, "n_out_mw": n_out_mw,
+                            "mag_window": (mag_lo, mag_hi),
                             "hyp_tol": hyp_tol, "scenario_hyp": scenario_hyp,
                             "status": "✅ Enough" if len(all_records) >= args.min_seeds else "⚠ Broadening"})
 
@@ -1652,11 +2291,33 @@ def main():
         applied_tiers.append(extreme_tier)
         run_tier_search(extreme_tier, len(tiers), is_final=True)
 
+    # ==================================================================
+    #  PER-EVENT DIVERSITY CAP — max max_per_event station records per event
+    #  (= 2×max_per_event waveform files, HNN + HNE each; default 3/6).
+    #
+    #  RELAXATION RULE (identical to the Tier-4 magnitude widening):
+    #  the cap is enforced ONLY if the tight search (Tiers 0–3, i.e.
+    #  mag_range = ±0.5) already produced >= min_seeds records.  If the
+    #  magnitude window had to be widened (Tier 4 ±1.0 or Tier 5 ±2.0),
+    #  the cap is dropped so that the widened search can still reach the
+    #  requested number of records.
+    # ==================================================================
+    max_applied_mag_range = max(t.get("mag_range", 0) for t in applied_tiers)
+    mag_relaxed = max_applied_mag_range > TIGHT_MAG_RANGE
+    per_event_cap_active = not mag_relaxed
+    if per_event_cap_active:
+        print(f"\n  🔒 Per-event cap active: ≤{max_per_event} station "
+              f"records (≤{max_chan_per_event} waveform files) per event — "
+              f"Tiers 0–3 met the minimum ({args.min_seeds} records)")
+    else:
+        print(f"\n  🔓 Per-event cap RELAXED (magnitude widened to ±{max_applied_mag_range:.1f}): "
+              f"no limit on records per event")
+
     if len(all_records) < args.min_seeds:
         n = len(all_records)
         n_wave = n // 2 * 2
         if n == 0:
-            print(f"\n  ❌ No records found after all broadening — nothing to download.")
+            print("\n  ❌ No records found after all broadening — nothing to download.")
             sys.exit(1)
         print(f"\n  ⚠ Only {n} channel records = ~{n_wave} waveforms after all broadening.")
         print(f"     Requested minimum was {args.min_seeds} waveforms ({min_pairs} pairs).")
@@ -1677,7 +2338,8 @@ def main():
                 "tier", "mag_min", "mag_max", "depth_min", "depth_max",
                 "epi_min", "epi_max", "vs30_min", "vs30_max",
                 "hyp_tol_km", "scenario_Rhyp_km",
-                "raw_records", "filtered_records", "status"
+                "raw_records", "no_mw_records", "out_of_window_mw_records",
+                "filtered_records", "status"
             ])
             w.writeheader()
             for tr in tier_results:
@@ -1695,6 +2357,8 @@ def main():
                     "hyp_tol_km": tr.get("hyp_tol", ""),
                     "scenario_Rhyp_km": f"{tr.get('scenario_hyp', scenario_hyp):.1f}",
                     "raw_records": tr["n_raw"],
+                    "no_mw_records": tr.get("n_no_mw", 0),
+                    "out_of_window_mw_records": tr.get("n_out_mw", 0),
                     "filtered_records": tr["n_filtered"],
                     "status": tr["status"],
                 }
@@ -1702,6 +2366,34 @@ def main():
         print(f"  ✓ Tier search history: {tier_csv}")
     except Exception as e:
         print(f"  ⚠ Could not write tier CSV: {e}")
+
+    # Hand the search results (and the possibly reduced budget) to the next stage
+    ctx.all_records = all_records
+    ctx.tier_results = tier_results
+    ctx.applied_tiers = applied_tiers
+    ctx.per_event_cap_active = per_event_cap_active
+    ctx.max_applied_mag_range = max_applied_mag_range
+    ctx.min_pairs = min_pairs
+
+
+def select_records(ctx):
+    """STEP 2b — rank the accepted records and pick the download short-list.
+
+    Records are ordered by tier first (tightest window first), then by the
+    composite proximity score ``|ΔM| + |ΔR_hyp| / 50``; the per-event
+    diversity cap is applied on top when it is active.
+
+    Returns
+    -------
+    (selected, event_stations)
+        The short-listed channel records, plus the same records grouped by
+        event id for the downloader.
+    """
+    args = ctx.args
+    mag, scenario_hyp = ctx.mag, ctx.hyp
+    max_per_event, max_chan_per_event = ctx.max_per_event, ctx.max_chan_per_event
+    per_event_cap_active = ctx.per_event_cap_active
+    all_records = ctx.all_records
 
     # ==================================================================
     #  STEP 2b — Parse & sort records
@@ -1721,12 +2413,23 @@ def main():
     #
     #  The top max_seeds × 2 records (i.e. enough to form max_seeds
     #  waveform files assuming both horizontal components are available)
-    #  are selected for download.
+    #  are selected for download, subject to the per-event diversity cap
+    #  (max_per_event station records per event when it is active).
     # ==================================================================
     print("\n── Sorting and selecting records ──")
 
+    # Mw is MANDATORY: records without a usable Mw were already discarded in
+    # search_esm(); drop any that slipped through instead of inventing a value.
+    n_no_mw = sum(1 for r in all_records
+                  if (r.get("_mw") or record_mw(r)) is None)
+    if n_no_mw:
+        print(f"  ⚠ Dropping {n_no_mw} record(s) without Mw")
+        all_records = [r for r in all_records
+                       if (r.get("_mw") or record_mw(r)) is not None]
+        ctx.all_records = all_records
+
     for r in all_records:
-        r["_mag"] = safe_float(r.get("mw"))
+        r["_mag"] = r.get("_mw") or record_mw(r)
         r["_hyp"] = safe_float(r.get("hyp_dist"), default=scenario_hyp + 999)
         # prefer preferred_vs30_m_s, fallback vs30_m_s
         vs30_val = r.get("preferred_vs30_m_s") or r.get("vs30_m_s")
@@ -1738,9 +2441,24 @@ def main():
     # Sort by tier (tightest first), then by composite proximity score
     all_records.sort(key=lambda r: (r.get("_tier", 99), r["_mag_diff"] + r["_hyp_diff"] / 50.0))
 
-    selected = all_records[:args.max_seeds * 2]
+    # Apply the per-event diversity cap to the download short-list.  When the
+    # cap is active at most max_per_event distinct stations are taken
+    # from each event — keeping all their channel rows, i.e. ~2×max_per_event
+    # files (HNN + HNE each) — so a station is never left with a single component.
+    selected = cap_per_event(
+        all_records,
+        event_key=lambda r: r.get("esm_event_id", ""),
+        item_key=lambda r: r.get("station_code", ""),
+        cap=max_per_event if per_event_cap_active else None,
+        total_limit=args.max_seeds * 2,
+    )
+    n_selected_events = len({r.get("esm_event_id", "") for r in selected})
     print(f"  Selected {len(selected)} channel records "
-          f"→ up to {len(selected)//2*2} waveform files")
+          f"→ up to {len(selected)//2*2} waveform files "
+          f"({n_selected_events} events)")
+    if per_event_cap_active:
+        print(f"  🔒 Per-event cap enforced: ≤{max_per_event} station "
+              f"records (≤{max_chan_per_event} files) per event")
 
     # Group by event ID + station for efficient download
     event_stations = {}
@@ -1754,24 +2472,39 @@ def main():
 
     print(f"  → {len(event_stations)} unique events")
 
-    # ==================================================================
-    #  DRY RUN
-    # ==================================================================
-    if args.dry_run:
-        print("\n" + "=" * 70)
-        print("🔍  DRY RUN —  No downloads performed")
-        print("=" * 70)
-        for eid, info in sorted(event_stations.items()):
-            stns = sorted(info["stations"])
-            print(f"\n  Event {eid}  ({info['event_name']})")
-            print(f"    Stations ({len(stns)}): {', '.join(stns[:8])}")
-            if len(stns) > 8:
-                print(f"      ... and {len(stns)-8} more")
-            print(f"    Records: {len(info['records'])}")
-        print(f"\n  Total: {len(selected)} channel records across {len(event_stations)} unique events")
-        print(f"  Would create up to {len(selected)} .acc waveform files (paired by station)")
-        print("\n  Run without --dry-run to download.")
-        return
+    return selected, event_stations
+
+
+def print_dry_run(selected, event_stations):
+    """Preview the download plan without performing any ESM request."""
+    print("\n" + "=" * 70)
+    print("🔍  DRY RUN —  No downloads performed")
+    print("=" * 70)
+    for eid, info in sorted(event_stations.items()):
+        stns = sorted(info["stations"])
+        print(f"\n  Event {eid}  ({info['event_name']})")
+        print(f"    Stations ({len(stns)}): {', '.join(stns[:8])}")
+        if len(stns) > 8:
+            print(f"      ... and {len(stns)-8} more")
+        print(f"    Records: {len(info['records'])}")
+    print(f"\n  Total: {len(selected)} channel records across {len(event_stations)} unique events")
+    print(f"  Would create up to {len(selected)} .acc waveform files (paired by station)")
+    print("\n  Run without --dry-run to download.")
+
+
+def acquire_waveforms(ctx, selected, event_stations):
+    """STEP 4 — read the local archive and download whatever is missing.
+
+    Returns
+    -------
+    list
+        Every available horizontal component (``all_peer``); the temporary
+        directory used for the conversion is stored on ``ctx.tmp`` so that
+        the caller can clean it up.
+    """
+    mag, scenario_hyp, vs30 = ctx.mag, ctx.hyp, ctx.vs30
+    input_dir, seed_scenario_dir = ctx.input_dir, ctx.seed_scenario_dir
+    all_records = ctx.all_records
 
     # ==================================================================
     #  STEP 4 — Obtain waveforms (local + download missing)
@@ -1820,7 +2553,7 @@ def main():
         )
         if local_files:
             print(f"\n  📂 Found {len(local_files)} existing file(s) in '{seed_scenario_dir}/'")
-            print(f"     → Reading locally (applying tier filters)...")
+            print("     → Reading locally (applying tier filters)...")
             n_skipped = 0
             for fpath in local_files:
                 with open(fpath, "rb") as fh:
@@ -1828,14 +2561,8 @@ def main():
                 parsed = parse_dyna_ascii(raw)
                 if parsed is None:
                     continue
-                # Convert to g if needed
-                units = parsed.get("units", "").lower().replace("^", "²").replace("gal", "cm/s²")
-                if "m/s²" in units or "m/s2" in units:
-                    factor = 9.80665
-                elif "cm/s²" in units or "cm/s2" in units:
-                    factor = 980.665
-                else:
-                    factor = 1.0
+                # Convert to g if the header declares a different unit
+                factor = units_to_g_factor(parsed.get("units", ""))
                 if factor != 1.0:
                     parsed["ns_data"] = parsed["ns_data"] / factor
                     parsed["ew_data"] = parsed["ew_data"] / factor
@@ -1929,7 +2656,10 @@ def main():
                 # Use values from the DYNA file header when available,
                 # otherwise fall back to the flatfile record, then scenario.
                 if r.get("magnitude") is None:
-                    r["magnitude"] = safe_float(_rm.get("mw"), mag)
+                    # No Mw in the DYNA header and none in the flatfile: keep
+                    # it unset so the pair is discarded (never assume the
+                    # target magnitude).
+                    r["magnitude"] = safe_float(_rm.get("mw"), default=None)
                 if r.get("distance") is None:
                     r["distance"] = safe_float(_rm.get("hyp_dist"), scenario_hyp)
                 if r.get("vs30_val") is None:
@@ -1941,7 +2671,41 @@ def main():
     else:
         os.makedirs(seed_scenario_dir, exist_ok=True)
 
-    # ---- 4b. Download remaining stations individually (by waveform) ----
+    # ---- 4b. Download the stations missing from the local archive ----
+    all_peer.extend(download_missing_stations(
+        ctx, event_stations, covered_stations, allowed_stations, tmp))
+
+    n_local = sum(1 for p in all_peer if p.get("source") == "LOCAL")
+    n_dl = len(all_peer) - n_local
+    parts = []
+    if n_local:
+        parts.append(f"{n_local} from local archive")
+    if n_dl:
+        parts.append(f"{n_dl} downloaded from ESM")
+    print(f"\n  📦 Total: {len(all_peer)} component files ({', '.join(parts)})")
+
+    if not all_peer:
+        print("  ❌ No waveform files obtained. Aborting.")
+        shutil.rmtree(tmp, ignore_errors=True)
+        sys.exit(1)
+
+    ctx.all_peer = all_peer
+    ctx.tmp = tmp
+    return all_peer
+
+
+def download_missing_stations(ctx, event_stations, covered_stations,
+                              allowed_stations, tmp):
+    """Download and convert every (event, station) absent from the archive.
+
+    Runs one request per station so that a single failing station cannot
+    discard an entire event; each successful ZIP is also copied verbatim to
+    ``Seed/{scenario}/`` as a local cache for the next run.
+    """
+    mag, vs30 = ctx.mag, ctx.vs30
+    seed_scenario_dir = ctx.seed_scenario_dir
+    token_path = ctx.token_path
+
     # Build a flat list of (event_id, station, event_name) to download one by one
     dl_jobs = []
     for eid, info in sorted(event_stations.items()):
@@ -1950,6 +2714,7 @@ def main():
                 dl_jobs.append((eid, stn, info["event_name"]))
     n_jobs = len(dl_jobs)
 
+    downloaded = []
     for jidx, (eid, stn, ev_name) in enumerate(dl_jobs):
         print(f"\n  [{jidx+1}/{n_jobs}] {ev_name} / {stn}")
 
@@ -1999,12 +2764,14 @@ def main():
                                if rec.get("station_code", "") == stn]
                 if stn_records:
                     rec = stn_records[0]
-                    r["magnitude"] = safe_float(rec.get("mw"))
+                    r["magnitude"] = safe_float(rec.get("mw"), default=None)
                     r["distance"] = safe_float(rec.get("hyp_dist"), 999)
                     vs30_v = rec.get("preferred_vs30_m_s") or rec.get("vs30_m_s")
                     r["vs30_val"] = safe_float(vs30_v)
                 else:
-                    r["magnitude"] = mag
+                    # Unknown magnitude: leave it unset so the pair is
+                    # discarded downstream (never substitute the target Mw).
+                    r["magnitude"] = None
                     r["distance"] = 999
                     r["vs30_val"] = vs30
 
@@ -2012,22 +2779,950 @@ def main():
         for r in results:
             if not r.get("event_name", "").strip():
                 r["event_name"] = eid
-        all_peer.extend(results)
+        downloaded.extend(results)
         print(f"      ✓ {len(results)} component files")
 
-    n_local = sum(1 for p in all_peer if p.get("source") == "LOCAL")
-    n_dl = len(all_peer) - n_local
-    parts = []
-    if n_local:
-        parts.append(f"{n_local} from local archive")
-    if n_dl:
-        parts.append(f"{n_dl} downloaded from ESM")
-    print(f"\n  📦 Total: {len(all_peer)} component files ({', '.join(parts)})")
+    return downloaded
 
-    if not all_peer:
-        print("  ❌ No waveform files obtained. Aborting.")
-        shutil.rmtree(tmp, ignore_errors=True)
+
+# ---------------------------------------------------------------------------
+# Optional seed trimming (--cut-seed)
+# ---------------------------------------------------------------------------
+
+G_CM_S2 = 980.665   # 1 g expressed in cm/s²
+
+
+def arias_cumulative(acc_g, dt):
+    """Cumulative Arias intensity [cm/s] of an acceleration given in g.
+
+    ``IA(t) = (π / 2g) ∫₀ᵗ a(τ)² dτ`` with the acceleration taken in cm/s²,
+    which is the unit convention used by :mod:`signal_analysis`.
+    """
+    a = np.asarray(acc_g, dtype=float) * G_CM_S2
+    if a.size == 0:
+        return np.zeros(0), 0.0
+    ia = np.cumsum(a * a) * float(dt) * (np.pi / (2.0 * G_CM_S2))
+    return ia, float(ia[-1])
+
+
+def arias_window(acc_g, dt, low_pct, high_pct, margin_pre_s, margin_post_s):
+    """Sample range ``[i0, i1)`` between *low_pct* and *high_pct* of final IA.
+
+    ``margin_pre_s`` seconds are added before the window and ``margin_post_s``
+    seconds after it; each margin is applied only where the record allows it
+    ("if available").  Returns ``(i0, i1)``.
+    """
+    ia, ia_total = arias_cumulative(acc_g, dt)
+    n = len(ia)
+    if n == 0 or ia_total <= 0.0:
+        return 0, n
+    i_lo = int(np.searchsorted(ia, low_pct / 100.0 * ia_total, side="left"))
+    i_hi = int(np.searchsorted(ia, high_pct / 100.0 * ia_total, side="left"))
+    pad_pre = int(round(float(margin_pre_s) / float(dt)))
+    pad_post = int(round(float(margin_post_s) / float(dt)))
+    i0 = max(0, i_lo - pad_pre)
+    i1 = min(n, i_hi + 1 + pad_post)
+    if i1 <= i0:            # degenerate IA curve: keep the whole record
+        return 0, n
+    return i0, i1
+
+
+def baseline_correct_seed(acc_g, dt, fmin=0.1):
+    """Baseline-corrected ``(time, acc, vel, disp)`` of a record given in g.
+
+    The correction is the one of ``signal_analysis.mytools.baseline``
+    (bandpass, double integration, detrend + taper, acceleration recomputed
+    from the corrected displacement).  ``baseline`` returns arrays of
+    slightly different lengths (each integration loses one sample), so all
+    four outputs are trimmed to their common length.  Returned units:
+    acc [g], vel [cm/s], disp [cm].
+    """
+    acc_cm = np.asarray(acc_g, dtype=float) * G_CM_S2
+    time = np.arange(len(acc_cm), dtype=float) * float(dt)
+    tempo, acc_bc, vel_bc, spo_bc, _fminu, _fmaxu = _sa_tool.baseline(
+        acc_cm, time, const=1.0, fmin=fmin, coswin=0.25)
+    n = min(len(tempo), len(acc_bc), len(vel_bc), len(spo_bc))
+    return (np.asarray(tempo[:n]),
+            np.asarray(acc_bc[:n]) / G_CM_S2,
+            np.asarray(vel_bc[:n]),
+            np.asarray(spo_bc[:n]))
+
+
+def _safe_name(text):
+    """Filename-safe version of an event id / station name."""
+    return "".join(c if (c.isalnum() or c in "-_") else "_" for c in str(text))
+
+
+def plot_seed_cut(plt, ctx, comps, low, high, margin_pre, margin_post):
+    """One figure per station pair: original vs cut acc/vel/disp (NS and EW).
+
+    Columns are the two horizontal components, rows are acceleration [cm/s²],
+    velocity [cm/s] and displacement [cm].  The original record and the cut +
+    baseline-corrected one are overlaid; dashed lines mark the cut window.
+    """
+    ev_name = comps[0].get("event_name") or comps[0].get("source_event")
+    ev_id = comps[0].get("source_event")
+    stn = comps[0]["station"]
+
+    fig, axes = plt.subplots(3, 2, figsize=(15, 10), sharex="col")
+    rows = (("acc", r"Acceleration [cm/s$^2$]"),
+            ("vel", "Velocity [cm/s]"),
+            ("spo", "Displacement [cm]"))
+    plotted = False
+
+    for col, chan in enumerate(("HNN", "HNE")):
+        p = next((q for q in comps if q["channel"] == chan), None)
+        if p is None or "acc_raw" not in p or "acc_cut_index" not in p:
+            for row in range(3):
+                axes[row, col].set_visible(False)
+            continue
+
+        dt = float(p["dt"])
+        raw = p["acc_raw"]
+        i0, i1 = p["acc_cut_index"]
+
+        t_o, acc_o, vel_o, disp_o = baseline_correct_seed(raw, dt)
+        t_c, acc_c, vel_c, disp_c = baseline_correct_seed(raw[i0:i1], dt)
+        t_c = t_c + i0 * dt
+
+        series_o = {"acc": acc_o * G_CM_S2, "vel": vel_o, "spo": disp_o}
+        series_c = {"acc": acc_c * G_CM_S2, "vel": vel_c, "spo": disp_c}
+        color = "tab:red" if chan == "HNN" else "tab:blue"
+
+        for row, (key, ylabel) in enumerate(rows):
+            ax = axes[row, col]
+            ax.plot(t_o, series_o[key], color="0.6", lw=0.8, label="original")
+            ax.plot(t_c, series_c[key], color=color, lw=1.0,
+                    label="cut + baseline")
+            ax.axvline(i0 * dt, color="k", ls="--", lw=0.8)
+            ax.axvline(i1 * dt, color="k", ls="--", lw=0.8)
+            ax.grid(alpha=0.3)
+            if row == 0:
+                ax.set_title(f"{chan}  ({'NS' if chan == 'HNN' else 'EW'})")
+                ax.legend(fontsize=9, loc="upper right")
+            if col == 0:
+                ax.set_ylabel(ylabel)
+            if row == 2:
+                ax.set_xlabel("Time [s]")
+        plotted = True
+
+    fig.suptitle(f"Seed cut — {ev_name} / {stn}  "
+                 f"(Arias {low:g}%–{high:g}%, "
+                 f"margins {margin_pre:g} s before / {margin_post:g} s after)",
+                 fontsize=14)
+    fig.tight_layout(rect=(0, 0, 1, 0.96))
+
+    fig_dir = os.path.join(f"Figures{ctx.suffix}", "SeedCut")
+    os.makedirs(fig_dir, exist_ok=True)
+    path = os.path.join(
+        fig_dir, f"seedcut_{_safe_name(stn)}_{_safe_name(ev_id)}.png")
+    fig.savefig(path, dpi=130)
+    plt.close(fig)
+    return path if plotted else None
+
+
+def cut_seeds(ctx):
+    """STEP 4b (optional, ``--cut-seed``) — trim seeds and correct the baseline.
+
+    For every station pair found in ``ctx.all_peer``:
+
+      * the Arias intensity of each horizontal component is computed on the
+        record as downloaded;
+      * the strong-motion window is the union of the NS and EW ranges between
+        ``--arias-low`` and ``--arias-high`` percent of the final IA, widened
+        by ``--cut-margin-pre`` seconds before and ``--cut-margin-post``
+        seconds after, and clipped to the record when a margin is not
+        available;
+      * both components are cut on that common window and baseline-corrected;
+      * the shortened, corrected components replace the raw ones, so the
+        RotD50 scoring *and* the saved ``fileNNN_*.acc`` use them;
+      * one comparison figure per pair is written to
+        ``Figures{SUFFIX}/SeedCut/``.
+    """
+    args = ctx.args
+    all_peer = ctx.all_peer
+    suffix = ctx.suffix
+    low = float(args.arias_low)
+    high = float(args.arias_high)
+    margin_pre = float(getattr(args, "cut_margin_pre", 6.0))
+    margin_post = float(getattr(args, "cut_margin_post", 3.0))
+    legacy_margin = getattr(args, "cut_margin", None)
+    if legacy_margin is not None:      # --cut-margin overrides both sides
+        margin_pre = margin_post = float(legacy_margin)
+
+    if not (0.0 <= low < high <= 100.0):
+        print(f"  ❌ --arias-low/--arias-high must satisfy 0 ≤ low < high ≤ 100 "
+              f"(got {low:g} / {high:g})")
         sys.exit(1)
+    if margin_pre < 0 or margin_post < 0:
+        print(f"  ❌ --cut-margin-pre/--cut-margin-post must be ≥ 0 "
+              f"(got {margin_pre:g} / {margin_post:g})")
+        sys.exit(1)
+
+    print("─" * 70)
+    print("STEP 4b ── Cut seeds to the strong-motion window + baseline correction")
+    print("─" * 70)
+    use_picker = getattr(args, "cut_seed_method", "arias") == "picker"
+    if use_picker:
+        try:
+            load_picker_library(getattr(args, "picker_lib", None))
+        except Exception as exc:
+            print(f"  ❌ {exc}")
+            sys.exit(1)
+        print(f"  Window: FilterPicker5 picks −{margin_pre:g} s / "
+              f"+{margin_post:g} s  ({_PICKER_LIB['path']})")
+    else:
+        print(f"  Arias window: {low:g}% → {high:g}% of final value, "
+              f"margins {margin_pre:g} s before / {margin_post:g} s after")
+    picker_kwargs = {
+        "filter_window": getattr(args, "pick_filter_window", None),
+        "long_term_window": getattr(args, "pick_long_term_window", None),
+        "threshold1": getattr(args, "pick_threshold1", 10.0),
+        "threshold2": getattr(args, "pick_threshold2", 10.0),
+        "t_up_event": getattr(args, "pick_tupevt", None),
+    }
+
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        plt = None
+
+    groups = defaultdict(list)
+    for p in all_peer:
+        groups[(p.get("source_event"), p["station"])].append(p)
+
+    n_pairs = 0
+    n_files = 0
+    n_figs = 0
+    for (_ev_id, stn), comps in sorted(
+            groups.items(), key=lambda kv: (kv[0][1], str(kv[0][0]))):
+        dt_ref = float(comps[0].get("dt", 0.0)) or 1.0
+        windows = {}
+        lengths = {}
+        for p in comps:
+            acc = np.asarray(p.get("acc", []), dtype=float)
+            lengths[p["channel"]] = len(acc)
+            if len(acc) < 4 or not p.get("dt"):
+                continue
+            if use_picker:
+                win = picker_cut_window(
+                    acc, float(p["dt"]), margin_pre, margin_post,
+                    fallback=getattr(args, "pick_fallback", "arias"),
+                    arias_low=low, arias_high=high,
+                    picker_kwargs=picker_kwargs)
+                if win is not None:
+                    windows[p["channel"]] = (win["i0"], win["i1"])
+                    p["picks"] = win["picks"]
+            else:
+                windows[p["channel"]] = arias_window(
+                    acc, float(p["dt"]), low, high, margin_pre, margin_post)
+        if not windows:
+            continue
+
+        i0 = min(w[0] for w in windows.values())
+        i1 = max(w[1] for w in windows.values())
+        ref_len = max(lengths.values())
+
+        cut_any = False
+        for p in comps:
+            acc = np.asarray(p.get("acc", []), dtype=float)
+            if len(acc) < 4 or p["channel"] not in windows:
+                continue
+            i1c = min(i1, len(acc))
+            if i1c - i0 < 4:
+                print(f"  ⚠ {stn}/{p['channel']}: Arias window too short — "
+                      f"component kept unchanged")
+                continue
+            raw = acc.copy()
+            _t, acc_bc, _v, _d = baseline_correct_seed(
+                raw[i0:i1c], float(p["dt"]))
+            p["acc_raw"] = raw
+            p["acc_cut_index"] = (i0, i1c)
+            p["acc"] = acc_bc
+            p["pga"] = float(np.max(np.abs(acc_bc))) if len(acc_bc) else 0.0
+            cut_any = True
+            n_files += 1
+
+        if not cut_any:
+            continue
+        n_pairs += 1
+        keep_pct = 100.0 * (i1 - i0) / max(ref_len, 1)
+        print(f"  ✓ {stn:<12s} window {i0 * dt_ref:7.2f} → {i1 * dt_ref:7.2f} s"
+              f"   ({keep_pct:4.1f}% of {ref_len} samples)")
+
+        if plt is not None:
+            try:
+                if plot_seed_cut(plt, ctx, comps, low, high,
+                                 margin_pre, margin_post):
+                    n_figs += 1
+            except Exception as exc:                      # pragma: no cover
+                print(f"      ⚠ comparison plot failed for {stn}: {exc}")
+
+    if n_files == 0:
+        print("  ⚠ No component could be cut — seeds left unchanged.")
+        return
+
+    print(f"\n  ✅ Cut + baseline-corrected {n_files} components "
+          f"({n_pairs} station pairs)")
+    print("     NS/EW share the same window; scoring and the saved .acc use "
+          "the corrected records")
+    if plt is None:
+        print("  ⚠ matplotlib not available — cut figures skipped")
+    else:
+        print(f"  → {n_figs} figure(s) in 'Figures{suffix}/SeedCut/'")
+
+
+# ---------------------------------------------------------------------------
+# C picker (Lomax FilterPicker5) — cut windows from phase picks, via ctypes
+# ---------------------------------------------------------------------------
+#
+# The cut window of a seed can be defined by the Anthony Lomax FilterPicker5
+# C picker instead of the Arias-intensity rule.  The picker is compiled once
+# into a shared library (./build_picker_lib.sh) and called from Python with
+# ctypes; the C sources are used unchanged.
+#
+#   ./build_picker_lib.sh                    # → src/libpicker.dylib | .so
+#   python download_seeds.py --picker-cut    # scan every Seed/*/*.ASC record
+#
+# Library lookup order: --picker-lib, $PICKER_LIB, src/libpicker.{dylib,so}.
+
+
+class PickData(ctypes.Structure):
+    """Mirror of ``PickData`` in the picker's PickData.h."""
+
+    _fields_ = [
+        ("polarity", ctypes.c_int),             # POLARITY_POS/UNKNOWN/NEG
+        ("polarityWeight", ctypes.c_double),
+        ("indices", ctypes.c_double * 2),        # pick time -/+ uncertainty
+        ("amplitude", ctypes.c_double),
+        ("amplitudeUnits", ctypes.c_int),
+        ("period", ctypes.c_double),
+    ]
+
+
+_PICKER_LIB = {"lib": None, "path": None}
+
+
+def picker_lib_path(explicit=None):
+    """Return the first existing picker shared library, or ``None``."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates = [explicit, os.environ.get("PICKER_LIB"),
+                  os.path.join(here, "libpicker.dylib"),
+                  os.path.join(here, "libpicker.so")]
+    for path in candidates:
+        if path and os.path.exists(path):
+            return path
+    return None
+
+
+def load_picker_library(explicit=None):
+    """Load ``libpicker`` with ctypes and declare ``Pick()``'s prototypes.
+
+    Raises
+    ------
+    FileNotFoundError
+        When no shared library is found (run ``./build_picker_lib.sh``).
+    """
+    if _PICKER_LIB["lib"] is not None:
+        return _PICKER_LIB["lib"]
+
+    path = picker_lib_path(explicit)
+    if path is None:
+        raise FileNotFoundError(
+            "picker library not found — build it with './build_picker_lib.sh' "
+            "or pass --picker-lib / set $PICKER_LIB")
+
+    lib = ctypes.CDLL(path)
+    pick_ptr = ctypes.POINTER(PickData)
+    lib.Pick.argtypes = [
+        ctypes.c_double,                          # deltaTime (dt)
+        ctypes.POINTER(ctypes.c_float),           # sample[]
+        ctypes.c_int,                             # num_samples
+        ctypes.c_double, ctypes.c_double,         # filterWindow, longTermWindow
+        ctypes.c_double, ctypes.c_double,         # threshold1, threshold2
+        ctypes.c_double,                          # tUpEvent
+        ctypes.POINTER(ctypes.c_void_p),          # FilterPicker5_Memory** (opaque)
+        ctypes.c_int,                             # useMemory
+        ctypes.POINTER(ctypes.POINTER(pick_ptr)),  # PickData***
+        ctypes.POINTER(ctypes.c_int),             # *pnum_picks
+        ctypes.c_char_p,                          # channel_id
+    ]
+    lib.Pick.restype = None
+    lib.free_PickList.argtypes = [ctypes.POINTER(pick_ptr), ctypes.c_int]
+    lib.free_PickList.restype = None
+    lib.free_FilterPicker5_Memory.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+    lib.free_FilterPicker5_Memory.restype = None
+
+    _PICKER_LIB["lib"] = lib
+    _PICKER_LIB["path"] = path
+    return lib
+
+
+def run_c_picker(acc, dt, filter_window=None, long_term_window=None,
+                 threshold1=10.0, threshold2=10.0, t_up_event=None,
+                 channel_id="PY"):
+    """Run FilterPicker5 on one component and return its picks.
+
+    The parameters are those of ``Pick()`` (FilterPicker5.h).  When the
+    windows are omitted, the same auto-scaling as ``picker_func_test.c`` is
+    used (filter 300·dt, long-term 500·dt, tUpEvent 20·dt).
+
+    Parameters
+    ----------
+    acc : array_like
+        Component samples (any amplitude unit — the picker is scale-free).
+    dt : float
+        Sampling interval [s].
+
+    Returns
+    -------
+    list of dict
+        ``{time_s, index0, index1, polarity, amplitude, period}`` sorted by
+        time; the pick itself lies midway between ``index0`` and ``index1``.
+    """
+    lib = load_picker_library()
+    dt = float(dt)
+    arr = np.ascontiguousarray(acc, dtype=np.float32)
+    if arr.size == 0 or not np.all(np.isfinite(arr)):
+        return []
+
+    fw = float(filter_window) if filter_window else 300.0 * dt
+    ltw = float(long_term_window) if long_term_window else 500.0 * dt
+    tup = float(t_up_event) if t_up_event else 20.0 * dt
+
+    mem = ctypes.c_void_p(None)
+    pick_list = ctypes.POINTER(ctypes.POINTER(PickData))()
+    num_picks = ctypes.c_int(0)
+    try:
+        lib.Pick(
+            ctypes.c_double(dt),
+            arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            ctypes.c_int(arr.size),
+            ctypes.c_double(fw), ctypes.c_double(ltw),
+            ctypes.c_double(float(threshold1)),
+            ctypes.c_double(float(threshold2)),
+            ctypes.c_double(tup),
+            ctypes.byref(mem), ctypes.c_int(0),
+            ctypes.byref(pick_list), ctypes.byref(num_picks),
+            str(channel_id).encode("ascii", "replace"),
+        )
+        picks = []
+        for idx in range(num_picks.value):
+            p = pick_list[idx].contents
+            picks.append({
+                "time_s": dt * 0.5 * (p.indices[0] + p.indices[1]),
+                "index0": float(p.indices[0]),
+                "index1": float(p.indices[1]),
+                "polarity": int(p.polarity),
+                "amplitude": float(p.amplitude),
+                "period": float(p.period),
+            })
+    finally:
+        if num_picks.value:
+            lib.free_PickList(pick_list, num_picks.value)
+        lib.free_FilterPicker5_Memory(ctypes.byref(mem))
+
+    picks.sort(key=lambda item: item["time_s"])
+    return picks
+
+
+def picker_cut_window(acc_g, dt, pre_s=5.0, post_s=5.0, min_duration_s=10.0,
+                      fallback="arias", arias_low=0.1, arias_high=99.0,
+                      picker_kwargs=None):
+    """Sample range ``[i0, i1)`` of the cut window identified by the C picker.
+
+    The window starts ``pre_s`` seconds before the earliest pick and ends
+    ``post_s`` seconds after the latest one, is widened to at least
+    ``min_duration_s``, and is clipped to the record.
+
+    When the picker returns no pick, ``fallback`` decides what to do:
+    ``"arias"`` (Arias window, ``arias_low``–``arias_high`` % with the same
+    pre/post margins), ``"whole"`` (keep the full record) or ``"skip"``.
+
+    Returns
+    -------
+    dict or None
+        ``{i0, i1, picks, source}`` where ``source`` is ``"picker"``,
+        ``"arias"`` or ``"whole"``; ``None`` when nothing usable was found.
+    """
+    acc = np.asarray(acc_g, dtype=float)
+    n = acc.size
+    if n < 4:
+        return None
+    dt = float(dt)
+
+    picks = run_c_picker(acc, dt, **(picker_kwargs or {}))
+    if picks:
+        t0 = picks[0]["time_s"] - float(pre_s)
+        t1 = picks[-1]["time_s"] + float(post_s)
+        if t1 - t0 < float(min_duration_s):
+            t1 = t0 + float(min_duration_s)
+        i0 = max(0, int(round(t0 / dt)))
+        i1 = min(n, int(round(t1 / dt)))
+        if i1 - i0 >= 4:
+            return {"i0": i0, "i1": i1, "picks": picks, "source": "picker"}
+
+    if fallback == "skip":
+        return None
+    if fallback == "whole":
+        return {"i0": 0, "i1": n, "picks": picks, "source": "whole"}
+
+    i0, i1 = arias_window(acc, dt, arias_low, arias_high, pre_s, post_s)
+    if i1 - i0 < 4:
+        return None
+    return {"i0": i0, "i1": i1, "picks": picks, "source": "arias"}
+
+
+def parse_seed_asc(filepath):
+    """Read one ESM per-component ASCII seed record (``*.ASC``).
+
+    The file is an ESM DYNA 1.2 export: ``KEY: value`` header lines (some
+    values wrap onto following lines) followed by the samples, one per line,
+    in the unit declared by ``UNITS`` (``cm/s^2`` for acceleration records).
+
+    Returns
+    -------
+    dict or None
+        Header fields (upper-case keys), ``dt``, ``acc_g`` (in g), the
+        grouping provenance (``event_id``, ``network``, ``station``,
+        ``location``, ``stream``) and ``start_time``/``pga``.
+    """
+    with open(filepath, "r", errors="replace") as fh:
+        lines = fh.read().splitlines()
+
+    # --- data section: the trailing block of all-numeric lines -------------
+    start = len(lines)
+    for i in range(len(lines) - 1, -1, -1):
+        tokens = lines[i].split()
+        if not tokens:
+            continue
+        try:
+            [float(tok) for tok in tokens]
+        except ValueError:
+            break
+        start = i
+    block = [ln for ln in lines[start:] if ln.strip()]
+    if not block:
+        return None
+    try:
+        values = np.array(block, dtype=float)       # fast path: one/line
+    except ValueError:
+        values = np.array([float(ln.split()[0]) for ln in block], dtype=float)
+
+    # --- header: "KEY: value" (continuation lines merged into previous key) -
+    header = {}
+    last_key = None
+    for ln in lines[:start]:
+        if ":" in ln:
+            key, _, val = ln.partition(":")
+            key = key.strip().upper().replace(" ", "_")
+            if key and len(key) < 60 and " " not in key:
+                header[key] = val.strip()
+                last_key = key
+        elif last_key and ln.strip():
+            header[last_key] = (header[last_key] + " " + ln.strip()).strip()
+
+    def _get(*keys):
+        for key in keys:
+            val = header.get(key)
+            if val not in (None, ""):
+                return val
+        return None
+
+    try:
+        dt = float(_get("SAMPLING_INTERVAL_S", "SAMPLING_INTERVAL", "DELTA"))
+    except (TypeError, ValueError):
+        dt = 0.005
+    units = _get("UNITS") or ""
+    acc_g = np.asarray(values, dtype=float) / units_to_g_factor(units)
+
+    # channel: header STREAM, else token 4 of NET.STA.LOC.CHA.D.EVENT...ASC
+    stream = (_get("STREAM") or "").upper()
+    if not stream:
+        for token in os.path.basename(filepath).split("."):
+            if len(token) == 3 and token[0] in "HBL" and token[-1] in "NEZ12":
+                stream = token.upper()
+                break
+
+    event_id = _get("EVENT_ID") or "UNKNOWN"
+    event_name = header.get("EVENT_NAME") or ""
+    if event_name.strip().lower() in ("", "none", "nan", "unknown"):
+        event_name = event_id
+
+    return {
+        "path": filepath,
+        "header": header,
+        "event_id": event_id,
+        "event_name": event_name,
+        "network": _get("NETWORK") or "",
+        "station": _get("STATION_CODE", "STATION") or "UNK",
+        "location": (_get("LOCATION") or "").strip(),
+        "stream": stream,
+        "units": units,
+        "dt": dt,
+        "npts": int(acc_g.size),
+        "acc_g": acc_g,
+        "start_time": _get("DATE_TIME_FIRST_SAMPLE_YYYYMMDD_HHMMSS"),
+        "pga": float(np.max(np.abs(acc_g))) if acc_g.size else 0.0,
+    }
+
+
+def _horizontal_axis(stream):
+    """Map a channel code to ``NS``/``EW``/``UD`` (``None`` if unknown)."""
+    code = (stream or "").upper().rstrip()
+    if not code:
+        return None
+    return {"N": "NS", "1": "NS", "E": "EW", "2": "EW",
+            "Z": "UD", "3": "UD"}.get(code[-1])
+
+
+def _seed_datetime_plus(start_time, seconds):
+    """``YYYYMMDD_HHMMSS[.fff]`` plus *seconds* → ``YYYY-MM-DD HH:MM:SS.mmm``."""
+    if not start_time:
+        return ""
+    text = str(start_time).strip()
+    base = None
+    for fmt in ("%Y%m%d_%H%M%S.%f", "%Y%m%d_%H%M%S"):
+        try:
+            base = datetime.strptime(text, fmt)
+            break
+        except ValueError:
+            continue
+    if base is None:
+        return ""
+    return (base + timedelta(seconds=float(seconds))).strftime(
+        "%Y-%m-%d %H:%M:%S.%f")[:-3]
+
+
+PICKER_CUT_CSV_FIELDS = [
+    "tier", "event_id", "event_name", "network", "station", "location",
+    "ns_file", "ew_file", "ns_stream", "ew_stream",
+    "dt_s", "i0", "i1", "window_start_s", "window_end_s", "window_source",
+    "npts_orig", "npts_cut", "duration_s",
+    "ns_picks", "ew_picks", "ns_first_pick_s", "ns_last_pick_s",
+    "ew_first_pick_s", "ew_last_pick_s",
+    "pga_ns_orig_g", "pga_ew_orig_g", "pga_ns_cut_g", "pga_ew_cut_g",
+    "start_time_utc", "cut_start_utc", "cut_end_utc", "acc_file_ns", "acc_file_ew",
+]
+
+
+def write_picker_cut_csv(filepath, rows):
+    """Write the identified cut windows as a CSV table."""
+    with open(filepath, "w", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=PICKER_CUT_CSV_FIELDS,
+                                extrasaction="ignore")
+        writer.writeheader()
+        for row in rows:
+            writer.writerow(row)
+    return filepath
+
+
+def plot_picker_cut(plt, comps, i0, i1, out_path):
+    """Original vs picker-cut accelerogram (acc/vel/disp, NS and EW)."""
+    fig, axes = plt.subplots(3, 2, figsize=(15, 10), sharex="col")
+    rows = (("acc", r"Acceleration [cm/s$^2$]"),
+            ("vel", "Velocity [cm/s]"),
+            ("spo", "Displacement [cm]"))
+
+    for col, axis_name in enumerate(("NS", "EW")):
+        rec = comps.get(axis_name)
+        if rec is None:
+            for r in range(3):
+                axes[r, col].set_visible(False)
+            continue
+        dt = float(rec["dt"])
+        raw = rec["acc_g"]
+        i1c = min(i1, raw.size)
+        if i1c - i0 < 4:
+            for r in range(3):
+                axes[r, col].set_visible(False)
+            continue
+        t_o, acc_o, vel_o, disp_o = baseline_correct_seed(raw, dt)
+        t_c, acc_c, vel_c, disp_c = baseline_correct_seed(raw[i0:i1c], dt)
+        t_c = t_c + i0 * dt
+        orig = {"acc": acc_o * G_CM_S2, "vel": vel_o, "spo": disp_o}
+        cut = {"acc": acc_c * G_CM_S2, "vel": vel_c, "spo": disp_c}
+        color = "tab:red" if axis_name == "NS" else "tab:blue"
+
+        for r, (key, ylabel) in enumerate(rows):
+            ax = axes[r, col]
+            ax.plot(t_o, orig[key], color="0.6", lw=0.8, label="original")
+            ax.plot(t_c, cut[key], color=color, lw=1.0,
+                    label="cut + baseline")
+            ax.axvline(i0 * dt, color="k", ls="--", lw=0.8)
+            ax.axvline(i1c * dt, color="k", ls="--", lw=0.8)
+            for pick in rec.get("picks", []):
+                ax.axvline(pick["time_s"], color="tab:green", ls=":", lw=0.7)
+            ax.grid(alpha=0.3)
+            if r == 0:
+                ax.set_title(f"{rec['stream'] or axis_name}  ({axis_name})")
+                ax.legend(fontsize=9, loc="upper right")
+            if col == 0:
+                ax.set_ylabel(ylabel)
+            if r == 2:
+                ax.set_xlabel("Time [s]")
+
+    ref = comps.get("NS") or comps.get("EW")
+    fig.suptitle(f"Picker cut — {ref['event_name']} / {ref['station']}  "
+                 f"(window {i0}–{i1} samples, green dotted = picks)",
+                 fontsize=13)
+    fig.tight_layout(rect=(0, 0, 1, 0.96))
+    fig.savefig(out_path, dpi=120)
+    plt.close(fig)
+    return out_path
+
+
+def picker_cut_seeds(args):
+    """STEP 4c (standalone, ``--picker-cut``) — cut windows from C-picker picks.
+
+    Reads every ``*.ASC`` record found under ``--seed-root`` (default
+    ``Seed/``), runs the Lomax FilterPicker5 picker on each horizontal
+    component, and derives one common NS/EW window per station record:
+
+      * window start = earliest pick − ``--pick-pre`` seconds;
+      * window end   = latest pick  + ``--pick-post`` seconds;
+      * widened to ``--pick-min-duration`` and clipped to the record;
+      * no pick found → ``--pick-fallback`` (arias / whole / skip).
+
+    For each tier directory the function writes, under ``<tier>/PickerCut/``:
+
+      * the cut + baseline-corrected accelerograms as PEER ``.acc`` files;
+      * ``picker_cut_windows.csv`` with every window and its UTC bounds;
+      * ``figures/pickercut_<station>_<event>.png`` (unless
+        ``--no-picker-figures``).
+
+    A combined CSV is written to ``<seed-root>/PickerCut/picker_cut_windows.csv``.
+    """
+    seed_root = getattr(args, "seed_root", None) or "Seed"
+    if not os.path.isdir(seed_root):
+        alt = os.path.join("..", seed_root)
+        if os.path.isdir(alt):
+            seed_root = alt
+        else:
+            print(f"  ❌ seed root not found: {seed_root}")
+            sys.exit(1)
+
+    pre = float(getattr(args, "pick_pre", 5.0))
+    post = float(getattr(args, "pick_post", 5.0))
+    min_dur = float(getattr(args, "pick_min_duration", 10.0))
+    fallback = getattr(args, "pick_fallback", "arias")
+    limit = int(getattr(args, "pick_limit", 0) or 0)
+    make_figs = not getattr(args, "no_picker_figures", False)
+    arias_low = float(getattr(args, "arias_low", 0.1))
+    arias_high = float(getattr(args, "arias_high", 99.0))
+    picker_kwargs = {
+        "filter_window": getattr(args, "pick_filter_window", None),
+        "long_term_window": getattr(args, "pick_long_term_window", None),
+        "threshold1": getattr(args, "pick_threshold1", 10.0),
+        "threshold2": getattr(args, "pick_threshold2", 10.0),
+        "t_up_event": getattr(args, "pick_tupevt", None),
+    }
+
+    print("─" * 70)
+    print("PICKER CUT ── Cut windows from FilterPicker5 phase picks (ctypes)")
+    print("─" * 70)
+    try:
+        load_picker_library(getattr(args, "picker_lib", None))
+    except Exception as exc:
+        print(f"  ❌ {exc}")
+        sys.exit(1)
+    print(f"  Picker library: {_PICKER_LIB['path']}")
+    print(f"  Window rule:    first pick −{pre:g} s → last pick +{post:g} s "
+          f"(min {min_dur:g} s; fallback: {fallback})")
+    print(f"  Seed root:      {seed_root}")
+
+    plt = None
+    if make_figs:
+        try:
+            import matplotlib
+            matplotlib.use("Agg")
+            import matplotlib.pyplot as plt
+        except ImportError:
+            print("  ⚠ matplotlib not available — cut figures skipped")
+            plt = None
+
+    # A tier is a folder holding *.ASC records: either a sub-folder of
+    # --seed-root (normal case) or --seed-root itself (single-tier runs).
+    root_entries = os.listdir(seed_root)
+    tier_entries = []
+    if any(f.upper().endswith(".ASC")
+           and os.path.isfile(os.path.join(seed_root, f)) for f in root_entries):
+        tier_entries.append((os.path.basename(os.path.abspath(seed_root)),
+                             seed_root))
+    tier_entries += [(d, os.path.join(seed_root, d)) for d in sorted(root_entries)
+                     if os.path.isdir(os.path.join(seed_root, d))
+                     and not d.startswith(".")]
+    if not tier_entries:
+        print(f"  ❌ no tier directories under {seed_root}")
+        sys.exit(1)
+
+    all_rows = []
+    n_figs_total = 0
+    for tier, tier_dir in tier_entries:
+        asc_files = sorted(f for f in os.listdir(tier_dir)
+                           if f.upper().endswith(".ASC"))
+        if not asc_files:
+            continue
+        print(f"\n── {tier}: {len(asc_files)} ASC record(s)")
+
+        groups = defaultdict(dict)
+        n_bad = 0
+        for fname in asc_files:
+            try:
+                rec = parse_seed_asc(os.path.join(tier_dir, fname))
+            except Exception as exc:                   # pragma: no cover
+                print(f"  ⚠ {fname}: {exc}")
+                n_bad += 1
+                continue
+            if rec is None or rec["acc_g"].size < 4:
+                n_bad += 1
+                continue
+            axis = _horizontal_axis(rec["stream"])
+            if axis not in ("NS", "EW"):
+                continue                                # vertical: not a pair
+            key = (rec["event_id"], rec["network"], rec["station"],
+                   rec["location"])
+            groups[key].setdefault(axis, rec)
+
+        pairs = [g for g in groups.values() if "NS" in g and "EW" in g]
+        if limit:
+            pairs = pairs[:limit]
+        print(f"   {len(groups)} record group(s), {len(pairs)} NS/EW pair(s)"
+              + (f", {n_bad} unreadable" if n_bad else ""))
+
+        out_dir = os.path.join(tier_dir, "PickerCut")
+        os.makedirs(out_dir, exist_ok=True)
+        fig_dir = os.path.join(out_dir, "figures")
+        if plt is not None:
+            os.makedirs(fig_dir, exist_ok=True)
+
+        rows = []
+        n_done = n_skip = 0
+        for comps in sorted(pairs, key=lambda g: (g["NS"]["station"],
+                                                   g["NS"]["event_id"])):
+            windows = {}
+            for axis in ("NS", "EW"):
+                rec = comps[axis]
+                win = picker_cut_window(
+                    rec["acc_g"], rec["dt"], pre, post, min_dur,
+                    fallback=fallback, arias_low=arias_low,
+                    arias_high=arias_high, picker_kwargs=picker_kwargs)
+                windows[axis] = win
+                rec["picks"] = win["picks"] if win else []
+            if not all(windows.values()):
+                n_skip += 1
+                continue
+
+            i0 = min(w["i0"] for w in windows.values())
+            i1 = max(w["i1"] for w in windows.values())
+            ns, ew = comps["NS"], comps["EW"]
+            npts_orig = max(ns["acc_g"].size, ew["acc_g"].size)
+            if min(i1, ns["acc_g"].size) - i0 < 4 or \
+               min(i1, ew["acc_g"].size) - i0 < 4:
+                n_skip += 1
+                continue
+
+            row = {
+                "tier": tier, "event_id": ns["event_id"],
+                "event_name": ns["event_name"], "network": ns["network"],
+                "station": ns["station"], "location": ns["location"],
+                "ns_file": os.path.basename(ns["path"]),
+                "ew_file": os.path.basename(ew["path"]),
+                "ns_stream": ns["stream"], "ew_stream": ew["stream"],
+                "dt_s": f"{ns['dt']:.6f}", "i0": i0, "i1": i1,
+                "window_start_s": f"{i0 * ns['dt']:.3f}",
+                "window_end_s": f"{i1 * ns['dt']:.3f}",
+                "window_source": "/".join(sorted({w["source"]
+                                                   for w in windows.values()})),
+                "npts_orig": npts_orig, "npts_cut": 0,
+                "duration_s": "",
+                "start_time_utc": _seed_datetime_plus(ns["start_time"], 0.0),
+                "cut_start_utc": _seed_datetime_plus(ns["start_time"], i0 * ns["dt"]),
+                "cut_end_utc": _seed_datetime_plus(ns["start_time"], i1 * ns["dt"]),
+            }
+            for axis, rec, tag in (("NS", ns, "ns"), ("EW", ew, "ew")):
+                picks = rec["picks"]
+                row[f"{tag}_picks"] = len(picks)
+                row[f"{tag}_first_pick_s"] = (f"{picks[0]['time_s']:.3f}"
+                                               if picks else "")
+                row[f"{tag}_last_pick_s"] = (f"{picks[-1]['time_s']:.3f}"
+                                              if picks else "")
+                row[f"pga_{tag}_orig_g"] = f"{rec['pga']:.4f}"
+
+            n_written = 0
+            for axis, rec, tag in (("NS", ns, "ns"), ("EW", ew, "ew")):
+                i1c = min(i1, rec["acc_g"].size)
+                raw = np.asarray(rec["acc_g"], dtype=float)
+                try:
+                    _t, acc_bc, _v, _d = baseline_correct_seed(
+                        raw[i0:i1c], float(rec["dt"]))
+                except Exception as exc:               # pragma: no cover
+                    print(f"  ⚠ {rec['station']}/{rec['stream']}: baseline "
+                          f"correction failed ({exc}); raw cut kept")
+                    acc_bc = raw[i0:i1c]
+                out_name = os.path.splitext(os.path.basename(rec["path"]))[0] + ".acc"
+                write_peer_acc(os.path.join(out_dir, out_name),
+                               rec["event_name"], rec["station"],
+                               rec["stream"], acc_bc, float(rec["dt"]))
+                row[f"acc_file_{tag}"] = out_name
+                row[f"pga_{tag}_cut_g"] = (
+                    f"{float(np.max(np.abs(acc_bc))):.4f}" if acc_bc.size else "")
+                n_written = max(n_written, int(acc_bc.size))
+            row["npts_cut"] = n_written
+            row["duration_s"] = f"{n_written * ns['dt']:.3f}"
+
+            if plt is not None:
+                fig_name = (f"pickercut_{_safe_name(ns['station'])}_"
+                            f"{_safe_name(ns['event_id'])}.png")
+                try:
+                    plot_picker_cut(plt, comps, i0, i1,
+                                    os.path.join(fig_dir, fig_name))
+                    n_figs_total += 1
+                except Exception as exc:               # pragma: no cover
+                    print(f"  ⚠ figure failed for {ns['station']}: {exc}")
+
+            rows.append(row)
+            n_done += 1
+
+        if rows:
+            write_picker_cut_csv(os.path.join(out_dir, "picker_cut_windows.csv"),
+                                 rows)
+            all_rows.extend(rows)
+        print(f"   ✓ {n_done} pair(s) cut, {n_skip} skipped"
+              f" → {out_dir}/")
+
+    combined_dir = os.path.join(seed_root, "PickerCut")
+    if all_rows:
+        os.makedirs(combined_dir, exist_ok=True)
+        path = write_picker_cut_csv(
+            os.path.join(combined_dir, "picker_cut_windows.csv"), all_rows)
+        print("\n" + "─" * 70)
+        print(f"  ✅ {len(all_rows)} station pair(s) cut, "
+              f"{n_figs_total} figure(s)")
+        print(f"  → combined table: {path}")
+    else:
+        print("\n  ⚠ No NS/EW pair could be processed.")
+
+
+def select_pairs(ctx):
+    """Cap the inventory to the station pairs closest to the target in M–R.
+
+    Pairs are ranked with :func:`pair_proximity` and a deterministic
+    ``(event, station)`` tie-break, so the outcome does not depend on the
+    download/archive iteration order.  The per-event cap is honoured while
+    it is active.  The result is stored on ``ctx.selected_stations``.
+    """
+    all_records = ctx.all_records
+    all_peer = ctx.all_peer
+    args = ctx.args
+    mag, scenario_hyp = ctx.mag, ctx.hyp
+    max_pairs = ctx.max_pairs
+    max_per_event, max_chan_per_event = ctx.max_per_event, ctx.max_chan_per_event
+    per_event_cap_active = ctx.per_event_cap_active
+    applied_tiers = ctx.applied_tiers
+    tmp = ctx.tmp
 
     # ==================================================================
     #  PAIR SELECTION — hard cap (30 pairs = 60 waveform files) applied to
@@ -2049,6 +3744,12 @@ def main():
     #  The TARGET_PAIRS closest pairs are kept; a deterministic
     #  (event, station) tie-break makes the result independent of the
     #  download/archive iteration order.
+    #
+    #  PER-EVENT DIVERSITY CAP (same relaxation rule as Tier 4):
+    #  at most max_per_event station pairs per event (= 2×max_per_event
+    #  waveform files) are kept while the cap is active.  It is active only
+    #  when Tiers 0–3 already met min_seeds and is dropped as soon as the
+    #  magnitude window had to be widened.
     # ==================================================================
 
     # Build all possible station pairs from the raw inventory
@@ -2059,17 +3760,6 @@ def main():
     # Hard cap on the number of station pairs entering scoring.
     # max_pairs = max_seeds // 2 → default 60 // 2 = 30 pairs (60 files).
     TARGET_PAIRS = max_pairs
-
-    def _pair_proximity(comps):
-        """Composite M–R proximity of a pair to the target scenario.
-
-        Lower = closer to the target:
-            |M_pair − M_target| + |R_hyp_pair − R_hyp_target| / 50
-        """
-        p_ns = comps.get("HNN") or next(iter(comps.values()))
-        p_mag = p_ns.get("magnitude") or mag
-        p_dist = p_ns.get("distance") or scenario_hyp
-        return abs(p_mag - mag) + abs(p_dist - scenario_hyp) / 50.0
 
     if len(all_records) >= args.min_seeds:
         # ── Enough records: run the pair refinement ──
@@ -2088,32 +3778,52 @@ def main():
         d_max = scenario_hyp + widest["hyp_tol"]
 
         candidates = []
+        n_no_mw = 0
         for key, comps in raw_groups.items():
             if "HNN" not in comps or "HNE" not in comps:
                 continue
             p_ns = comps["HNN"]
-            p_mag = p_ns.get("magnitude") or mag
+            p_mag = p_ns.get("magnitude")
             p_dist = p_ns.get("distance") or scenario_hyp
+            if p_mag is None or p_mag <= 0:
+                n_no_mw += 1          # no Mw → the pair is discarded
+                continue
             if m_min <= p_mag <= m_max and d_min <= p_dist <= d_max:
                 candidates.append((key, comps, p_mag, p_dist))
 
         # Keep the TARGET_PAIRS pairs CLOSEST to the target in magnitude–
         # distance space.  The (event, station) tie-break makes the result
         # deterministic and independent of download/archive order.
-        candidates.sort(key=lambda c: (_pair_proximity(c[1]), c[0]))
+        candidates.sort(key=lambda c: (pair_proximity(c[1], mag, scenario_hyp), c[0]))
+        if n_no_mw:
+            print(f"  ⏭  {n_no_mw} pair(s) discarded (no Mw)")
 
         selected_stations = {}  # (event, stn) → comps
+        per_event_counts = {}   # event id → pairs already kept
         print("\n── Pair selection from raw inventory ──")
         print(f"  Window (widest applied tier): M∈[{m_min:.2f},{m_max:.2f}]  "
               f"R∈[{d_min:.1f},{d_max:.1f}] km")
+        if per_event_cap_active:
+            print(f"  🔒 Per-event cap: ≤{max_per_event} pairs "
+                  f"(≤{max_chan_per_event} files) per event")
+        n_capped = 0
         for key, comps, p_mag, p_dist in candidates:
             if len(selected_stations) >= TARGET_PAIRS:
                 break
+            if per_event_cap_active:
+                ev = key[0]
+                if per_event_counts.get(ev, 0) >= max_per_event:
+                    n_capped += 1
+                    continue
+                per_event_counts[ev] = per_event_counts.get(ev, 0) + 1
             selected_stations[key] = comps
             print(f"    ✓  {key[1]:<12s}  M={p_mag:.2f}  R={p_dist:.1f} km  "
-                  f"(proximity={_pair_proximity(comps):.3f})")
+                  f"(proximity={pair_proximity(comps, mag, scenario_hyp):.3f})")
         print(f"  Kept {len(selected_stations)}/{len(candidates)} pairs closest "
               f"to the target (cap = {TARGET_PAIRS} pairs = {TARGET_PAIRS*2} files)")
+        if n_capped:
+            print(f"  ⏭  {n_capped} pair(s) skipped by the per-event cap "
+                  f"(≤{max_per_event} per event)")
 
         if len(selected_stations) < TARGET_PAIRS:
             n = len(selected_stations)
@@ -2128,23 +3838,66 @@ def main():
         # ── Too few records: skip tiered pair refinement, cap complete pairs ──
         print(f"\n  ⚠ First filter found only {len(all_records)} records "
               f"(<{args.min_seeds}), skipping tiered pair refinement.")
-        candidates = [
+        complete = [
             (key, comps) for key, comps in raw_groups.items()
             if "HNN" in comps and "HNE" in comps
         ]
-        candidates.sort(key=lambda c: (_pair_proximity(c[1]), c[0]))
-        selected_stations = dict(candidates[:TARGET_PAIRS])
+        # Mw is mandatory: pairs whose Mw is unknown/zero are discarded.
+        candidates = [
+            (key, comps) for key, comps in complete
+            if (comps["HNN"].get("magnitude") or 0) > 0
+        ]
+        n_no_mw = len(complete) - len(candidates)
+        if n_no_mw:
+            print(f"     ⏭  {n_no_mw} complete pair(s) discarded (no Mw)")
+        # --strict-mw: the widest applied tier window also applies to the pairs
+        # taken from the raw inventory (there is no other window check here).
+        if ctx.strict_mw and applied_tiers:
+            widest = max(applied_tiers, key=lambda t: (t["mag_range"], t["hyp_tol"]))
+            m_lo = mag - widest["mag_range"]
+            m_hi = mag + widest["mag_range"]
+            in_window = [c for c in candidates
+                         if m_lo <= c[1]["HNN"].get("magnitude", 0) <= m_hi]
+            n_out = len(candidates) - len(in_window)
+            if n_out:
+                print(f"     ⏭  {n_out} complete pair(s) discarded "
+                      f"(Mw outside [{m_lo:.2f}, {m_hi:.2f}])")
+            candidates = in_window
+        candidates.sort(key=lambda c: (pair_proximity(c[1], mag, scenario_hyp), c[0]))
+        selected_stations = dict(cap_per_event(
+            candidates,
+            event_key=lambda c: c[0][0],
+            cap=max_per_event if per_event_cap_active else None,
+            total_limit=TARGET_PAIRS,
+        ))
         n_pairs = len(selected_stations)
         if n_pairs == 0:
             print("  ❌ No complete station pairs (HNN+HNE) in inventory — aborting.")
             shutil.rmtree(tmp, ignore_errors=True)
             sys.exit(1)
         print(f"     → Using the {n_pairs} complete pair(s) closest to the "
-              f"target (cap = {TARGET_PAIRS} pairs).")
+              f"target (cap = {TARGET_PAIRS} pairs)")
+        if per_event_cap_active:
+            print(f"     🔒 Per-event cap: ≤{max_per_event} pairs "
+                  f"(≤{max_chan_per_event} files) per event")
 
     # Build station_items from the filtered selection
     station_items = list(selected_stations.items())
     print(f"\n  → {len(station_items)} station pairs enter RotD50 scoring")
+
+    ctx.selected_stations = selected_stations
+    return selected_stations
+
+
+def plot_magnitude_distance(ctx):
+    """Diagnostic figure: raw inventory, refined selection and tier windows."""
+    all_peer = ctx.all_peer
+    selected_stations = ctx.selected_stations
+    mag, depth, epi = ctx.mag, ctx.depth, ctx.epi
+    vs30, faulting, scenario_hyp = ctx.vs30, ctx.faulting, ctx.hyp
+    scenario_name, gmpe_code = ctx.scenario_name, ctx.gmpe_code
+    seed_gmpe_dir = ctx.seed_gmpe_dir
+    tier_results = ctx.tier_results
 
     # ==================================================================
     #  Magnitude–distance distribution figure
@@ -2161,11 +3914,17 @@ def main():
         raw_stations = {}
         for p in all_peer:
             key = (p["source_event"], p["station"])
-            if key not in raw_stations:
-                raw_stations[key] = {
-                    "mag": p.get("magnitude") or mag,
-                    "dist": p.get("distance") or scenario_hyp,
-                }
+            if key in raw_stations:
+                continue
+            mag_p = p.get("magnitude")
+            if mag_p is None or mag_p <= 0:
+                # No usable Mw: the point has no magnitude coordinate and is
+                # not plotted at an invented (target) magnitude.
+                continue
+            raw_stations[key] = {
+                "mag": mag_p,
+                "dist": p.get("distance") or scenario_hyp,
+            }
         raw_mags = [v["mag"] for v in raw_stations.values()]
         raw_dists = [v["dist"] for v in raw_stations.values()]
         ax.scatter(raw_mags, raw_dists, c="#e5e7eb", s=14, alpha=0.5,
@@ -2176,7 +3935,7 @@ def main():
         if selected_stations:
             for key, comps in selected_stations.items():
                 p_ns = comps.get("HNN") or next(iter(comps.values()))
-                ref_mags.append(p_ns.get("magnitude") or mag)
+                ref_mags.append(p_ns.get("magnitude"))
                 ref_dists.append(p_ns.get("distance") or scenario_hyp)
             ax.scatter(ref_mags, ref_dists, c="#93c5fd", s=20, alpha=0.7,
                        label=f"Refined inventory ({len(selected_stations)} event–station pairs)", zorder=3)
@@ -2229,6 +3988,22 @@ def main():
     except Exception as e:
         print(f"  ⚠ Could not create magnitude–distance distribution figure: {e}")
 
+
+def score_pairs(ctx):
+    """STEP 5–6 — pair HNN/HNE, compute RotD50 and rank against the target.
+
+    Ranking uses the amplitude-matched, frequency-weighted MSPE (shape only)
+    evaluated on 20 log-spaced frequencies; the full-resolution spectrum is
+    recomputed later, but only for the pairs that are actually saved.  The
+    ranked list is stored on ``ctx.scored_pairs``.
+    """
+    args = ctx.args
+    mag, vs30 = ctx.mag, ctx.vs30
+    min_pairs, max_pairs = ctx.min_pairs, ctx.max_pairs
+    target_freq, target_amp_g = ctx.target_freq, ctx.target_amp_g
+    selected_stations = ctx.selected_stations
+    tmp = ctx.tmp
+
     # ==================================================================
     #  STEP 5–6 — Pair HNN/HNE by station, compute RotD50, rank by MSPE
     #  CRITERIA:
@@ -2246,24 +4021,24 @@ def main():
     #        - target_amp_g > 0 (positive spectral acceleration)
     #      are included in the MSPE computation.
     #
-    #  5d. Spectral match score — Weighted Mean Squared Percentage Error:
-    #        MSPE = Σ w_i · ((RotD50_i − Target_i) / Target_i)²  × 100%
+    #  5d. Spectral match score — amplitude-matched Weighted Mean Squared
+    #      Percentage Error (shape only).  The RotD50 spectrum is first
+    #      normalised to the target mean level:
+    #        α = mean(Target) / mean(RotD50)          [valid band]
+    #        MSPE_amp = Σ w_i · ((α·RotD50_i − Target_i) / Target_i)² × 100%
     #        Weights:  3.0 for f ∈ [1.0, 10.0] Hz (engineering band)
     #                  1.0 for other frequencies
-    #        Final Score = max(0, 100 − MSPE)
+    #        Final Score = max(0, 100 − MSPE_amp)
+    #      The saved .acc files are scaled by α before writing.
     #
-    #  5e. Ranking:  station pairs sorted by ascending MSPE
-    #      (best match = lowest MSPE = highest Score)
+    #  5e. Ranking:  station pairs sorted by ascending MSPE_amp
+    #      (best match = lowest MSPE_amp = highest Score)
     # ==================================================================
     print("─" * 70)
     print("STEP 5–6 ── Pair components, compute RotD50, rank vs GMPE target (squared distance)")
     print("─" * 70)
 
-    # Group downloaded components by (event, station) to form HNN/HNE pairs
-    station_groups = defaultdict(dict)
-    for p in all_peer:
-        key = (p["source_event"], p["station"])
-        station_groups[key][p["channel"]] = p
+    station_items = list(selected_stations.items())
 
     # Valid frequency band for MSPE comparison
     valid_mask = (target_freq >= FREQ_MIN) & (target_freq <= FREQ_MAX) & (target_amp_g > 0)
@@ -2286,6 +4061,11 @@ def main():
 
         p_ns = comps["HNN"]
         p_ew = comps["HNE"]
+
+        # Mw is mandatory: a pair without it is never scored or saved.
+        pair_mw = p_ns.get("magnitude")
+        if pair_mw is None or pair_mw <= 0:
+            continue
 
         if abs(p_ns["dt"] - p_ew["dt"]) > 1e-6 or len(p_ns["acc"]) != len(p_ew["acc"]):
             print(f"  ⚠ Skipping {stn}: dt/npts mismatch "
@@ -2315,7 +4095,7 @@ def main():
         scored_pairs.append({
             "event_name": p_ns["event_name"],
             "station": stn,
-            "magnitude": p_ns.get("magnitude") or mag,
+            "magnitude": pair_mw,
             "distance": p_ns.get("distance") or 0,
             "vs30_val": p_ns.get("vs30_val") or vs30,
             "pga_ns": round(p_ns["pga"], 2),
@@ -2342,7 +4122,7 @@ def main():
     if len(scored_pairs) < min_pairs:
         n_wave = len(scored_pairs) * 2
         if len(scored_pairs) == 0:
-            print(f"\n  ❌ No complete station pairs after RotD50 scoring. Aborting.")
+            print("\n  ❌ No complete station pairs after RotD50 scoring. Aborting.")
             shutil.rmtree(tmp, ignore_errors=True)
             sys.exit(1)
         print(f"\n  ⚠ Only {len(scored_pairs)} complete station pairs ({n_wave} waveforms).")
@@ -2355,6 +4135,27 @@ def main():
           f"– {scored_pairs[-1]['rotd50_mape']:.2f}%]")
     n_keep = min(max_pairs, len(scored_pairs))
     print(f"  → Keeping {n_keep} pairs = {n_keep*2} waveform files")
+
+    ctx.score_freq = score_freq
+    ctx.valid_mask = valid_mask
+    ctx.scored_pairs = scored_pairs
+    return scored_pairs
+
+
+def save_outputs(ctx):
+    """STEP 7 — recompute full-resolution spectra and write the seed files.
+
+    The scoring stage worked on 20 log-spaced frequencies for speed; the
+    pairs that are kept are rescored on the complete target grid, scaled by
+    α and written to ``Input{SUFFIX}/`` plus the analysis metadata to
+    ``Seed/{scenario}_{gmpe}/``.
+    """
+    max_pairs = ctx.max_pairs
+    input_dir, seed_gmpe_dir = ctx.input_dir, ctx.seed_gmpe_dir
+    seed_scenario_dir = ctx.seed_scenario_dir
+    target_freq, target_amp_g = ctx.target_freq, ctx.target_amp_g
+    valid_mask = ctx.valid_mask
+    scored_pairs = ctx.scored_pairs
 
     # ==================================================================
     #  STEP 7 — Final selection: keep top-N best-matching pairs
@@ -2452,8 +4253,8 @@ def main():
             "score_amp": round(max(0, 100.0 - pair.get("mspe_amp", 0)), 1),
             "mspe_amp_pct": round(pair.get("mspe_amp", 0), 2),
             "scale": round(pair.get("scale", 1.0), 4),
-"pga_ns_cm_s2": pair["pga_ns"],
-            "pga_ew_cm_s2": pair["pga_ew"],
+            "pga_ns_g": pair["pga_ns"],
+            "pga_ew_g": pair["pga_ew"],
         })
 
     # Metadata + comparison → Seed/{scenario}_{gmpe}/ (analysis outputs)
@@ -2461,11 +4262,45 @@ def main():
     write_metadata_csv(meta_path, metadata_rows)
     synthesis_path = os.path.join(seed_gmpe_dir, "seeds_comparison.txt")
     print_summary(metadata_rows, filepath=synthesis_path)
+
+    # Remove waveforms left over from a previous selection.  A stale
+    # fileNNN_<other station>.acc sharing the same number with a file of the
+    # current selection makes the seed ambiguous: Matching_handle.py,
+    # IM_Analysis_SpectralMatched.py and Visualize.py could then use different
+    # records for the same F-number (the matched signal looked time-shifted).
+    keep = set()
+    for row in metadata_rows:
+        keep.update((row["file_ns"], row["file_ew"]))
+    removed = 0
+    if os.path.isdir(input_dir):
+        for fname in os.listdir(input_dir):
+            if (fname.startswith("file") and fname.endswith(".acc")
+                    and fname not in keep):
+                try:
+                    os.remove(os.path.join(input_dir, fname))
+                    removed += 1
+                except OSError as exc:
+                    print(f"  ⚠ cannot remove stale '{fname}': {exc}")
+    if removed:
+        print(f"  🧹 removed {removed} stale seed waveform(s) from "
+              f"'{input_dir}/' (not part of the current selection)")
+
     n_wave = len(best_pairs) * 2
     print(f"\n  ✅ {len(best_pairs)} station pairs ({n_wave} waveform files)")
     print(f"     Waveform files (.acc) → {input_dir}/  (inputs for rspm09)")
     print(f"     Analysis files       → {seed_gmpe_dir}/")
     print(f"     Original waveforms   → {seed_scenario_dir}/")
+
+    ctx.best_pairs = best_pairs
+    ctx.metadata_rows = metadata_rows
+    return best_pairs, metadata_rows
+
+
+def save_rot50_spectra(ctx):
+    """Write one ``.tgt`` RotD50 spectrum per saved station pair."""
+    target_freq = ctx.target_freq
+    seed_gmpe_dir = ctx.seed_gmpe_dir
+    best_pairs = ctx.best_pairs
 
     # ==================================================================
     #  Save RotD50 spectra in .tgt format for each selected station
@@ -2481,6 +4316,21 @@ def main():
         print(f"  ✓ {tgt_name}  (MSPE_amp={pair['rotd50_mape']:.2f}%)")
         n_tgt += 1
     print(f"  → {n_tgt} RotD50 .tgt files saved to '{seed_gmpe_dir}/'")
+
+
+def write_selection_report(ctx):
+    """Write the human-readable selection report (criteria, attempts, results)."""
+    args = ctx.args
+    mag, depth, epi = ctx.mag, ctx.depth, ctx.epi
+    vs30, faulting, rake, scenario_hyp = ctx.vs30, ctx.faulting, ctx.rake, ctx.hyp
+    suffix, target_fname = ctx.suffix, ctx.target_fname
+    seed_gmpe_dir = ctx.seed_gmpe_dir
+    tier_results = ctx.tier_results
+    all_records = ctx.all_records
+    metadata_rows = ctx.metadata_rows
+    max_per_event, max_chan_per_event = ctx.max_per_event, ctx.max_chan_per_event
+    per_event_cap_active = ctx.per_event_cap_active
+    max_applied_mag_range = ctx.max_applied_mag_range
 
     # ==================================================================
     #  Generate comprehensive report in SEED/seed{suffix}/
@@ -2500,8 +4350,13 @@ def main():
         f.write(f"  Epicentral dist:   {epi} km\n")
         f.write(f"  Hypocentral dist:  {scenario_hyp:.1f} km\n")
         f.write(f"  Vs30:              {vs30} m/s\n")
-        f.write(f"  Faulting:          {faulting}\n")
         f.write(f"  Rake:              {rake}\n")
+        if faulting:
+            f.write(f"  Faulting style:    {faulting} "
+                    f"(imposed via --style-of-faulting)\n")
+        else:
+            f.write(f"  Faulting style:    NOT applied (default; enable with "
+                    f"--style-of-faulting)\n")
         f.write(f"  Target file:       {target_fname}\n\n")
 
         # --- Search criteria & all attempts ---
@@ -2510,9 +4365,15 @@ def main():
         f.write("-" * 80 + "\n")
         for tr in tier_results:
             f.write(f"{tr['label']:<45} {tr['n_raw']:>6} {tr['n_filtered']:>8} {tr['status']:<20}\n")
+            if tr.get("n_no_mw"):
+                f.write(f"  {'':48}records without Mw discarded: {tr['n_no_mw']}\n")
+            if tr.get("n_out_mw"):
+                lo, hi = tr.get("mag_window", (0, 0))
+                f.write(f"  {'':48}records with Mw outside [{lo:.2f}, {hi:.2f}] "
+                        f"discarded: {tr['n_out_mw']}\n")
             # Print the actual params used
             for pk, pv in tr['params'].items():
-                if pk != 'style-of-faulting' and pk != 'output-format' and pk != 'include-fields':
+                if pk != 'output-format' and pk != 'include-fields':
                     f.write(f"  {'':48}{pk}: {pv}\n")
             f.write("\n")
 
@@ -2524,13 +4385,24 @@ def main():
         f.write(f"  Unique events:            {n_events}\n")
         f.write(f"  Unique stations:          {n_stations}\n\n")
 
+        # --- Per-event diversity cap ---
+        f.write("─── Per-event diversity cap ───\n")
+        f.write(f"  Max records per event:    {max_per_event} "
+                f"({max_chan_per_event} waveform files)\n")
+        f.write(f"  Active:                   "
+                f"{'YES' if per_event_cap_active else 'NO (relaxed with the magnitude tier)'}\n")
+        if not per_event_cap_active:
+            f.write(f"  Reason:                   magnitude window widened to "
+                    f"±{max_applied_mag_range:.1f} (Tiers 0–3 gave "
+                    f"< {args.min_seeds} records)\n")
+        f.write("\n")
+
         # --- Selected pairs table with filenames ---
         f.write("─── Selected station pairs (sorted by score, best first) ───\n\n")
         hdr = (f"{'Pair':>5}  {'Event':>22}  {'Station':>10}  {'Mag':>5}  "
                f"{'R_hyp':>6}  {'Vs30':>5}  {'Score':>6}  {'MSPE%':>7}  "
                f"{'+Score':>6}  {'+MSPE%':>7}  "
-               f"{'α':>7}  {'θ°':>5}  "
-               f"{'PGA_NS':>8}  {'PGA_EW':>8}  {'Filename'}")
+               f"{'α':>7}  {'PGA_NS[g]':>9}  {'PGA_EW[g]':>9}  {'Filename'}")
         f.write(hdr + "\n")
         f.write("-" * len(hdr) + "\n")
         for s in metadata_rows:
@@ -2540,13 +4412,20 @@ def main():
                 f"{s['vs30']:>5.0f}  {s['score']:>6.1f}  {s['rotd50_mape_pct']:>7.2f}  "
                 f"{s['score_amp']:>6.1f}  {s['mspe_amp_pct']:>7.2f}  "
                 f"{s['scale']:>7.4f}  "
-                f"{s['pga_ns_cm_s2']:>8.2f}  {s['pga_ew_cm_s2']:>8.2f}  "
+                f"{s['pga_ns_g']:>9.4f}  {s['pga_ew_g']:>9.4f}  "
                 f"{s['file_ns']}\n")
         f.write(f"\n  Total: {len(metadata_rows)} station pairs ({len(metadata_rows)*2} waveform files)\n")
-        f.write(f"  Score = 100 − MSPE_amp  |  α = mean(Target)/mean(RotD50)\n")
-        f.write(f"  Ranked by Score (amplitude-weighted, shape only) — file001 = best shape match\n")
+        f.write("  Score = 100 − MSPE_amp  |  α = mean(Target)/mean(RotD50)\n")
+        f.write("  Ranked by Score (amplitude-weighted, shape only) — file001 = best shape match\n")
 
     print(f"  ✓ Report: {report_path}")
+
+
+def write_spectra_pdf(ctx):
+    """Per-pair spectra PDF — one page per selected station pair."""
+    target_freq, target_amp_g = ctx.target_freq, ctx.target_amp_g
+    seed_gmpe_dir, suffix = ctx.seed_gmpe_dir, ctx.suffix
+    best_pairs = ctx.best_pairs
 
     # ==================================================================
     #  Per-pair spectra PDF in SEED/seed{suffix}/
@@ -2600,59 +4479,122 @@ def main():
     except Exception as e:
         print(f"  ⚠ Per-pair PDF error: {e}")
 
+
+def plot_comparison(ctx):
+    """Optional ``--plot``: target spectrum vs the best five RotD50 seeds."""
+    args = ctx.args
+    target_freq, target_amp_g = ctx.target_freq, ctx.target_amp_g
+    score_freq = ctx.score_freq
+    best_pairs = ctx.best_pairs
+    suffix = ctx.suffix
+
     # ==================================================================
     #  Optional:  --plot (RotD50 comparison)
     # ==================================================================
+    print("─" * 70)
+    print("── Generating comparison plot (RotD50)")
+    print("─" * 70)
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+
+        fig, ax = plt.subplots(figsize=(12, 7))
+        ax.loglog(target_freq, target_amp_g, "k-", lw=3, label="GMPE Target (RotD50)")
+        # Circle markers at the 20 log‑spaced scoring frequencies
+        ax.loglog(score_freq,
+                  interpolate_to_target(target_freq, target_amp_g, score_freq),
+                  "ko", ms=4, label=f"Scoring pts ({len(score_freq)})")
+
+        top5 = best_pairs[:5]
+        colors = plt.cm.Set1(np.linspace(0, 1, len(top5) + 2))
+        for j, pair in enumerate(top5):
+            score_val = max(0, 100.0 - pair["rotd50_mape"])
+            lbl = (f"{pair['station']}  Score={score_val:.1f}  "
+                   f"(MSPE_amp={pair['rotd50_mape']:.2f}%)")
+            ax.loglog(target_freq, pair["rotd50_sa"], "--", lw=1.5,
+                      color=colors[j], label=lbl, rasterized=True)
+            # Amplitude-matched spectrum (dotted, lighter shade)
+            score_amp = max(0, 100.0 - pair.get("mspe_amp", 0))
+            ax.loglog(target_freq, pair["scaled_sa"], ":", lw=1.2,
+                      color=colors[j], alpha=0.8, rasterized=True,
+                      label=f"{pair['station']} α·RotD50  "
+                            f"Score$_{{amp}}$={score_amp:.1f}")
+
+        ax.set_xlabel("Frequency [Hz]")
+        ax.set_ylabel("SA [g]")
+        ax.set_title(f"RotD50 spectra vs GMPE target  —  {os.path.basename(args.config)}")
+        ax.grid(True, which="both", alpha=0.3)
+        ax.legend(fontsize=8, loc="lower left")
+
+        fig_dir = f"Figures{suffix}"
+        os.makedirs(fig_dir, exist_ok=True)
+        plot_path = os.path.join(fig_dir, f"seed_rotd50_comparison{suffix}.png")
+        fig.savefig(plot_path, dpi=150, bbox_inches="tight")
+        plt.close(fig)
+        print(f"  ✓ Plot: {plot_path}")
+    except ImportError:
+        print("  ⚠ matplotlib not available — skipping plot")
+    except Exception as e:
+        print(f"  ⚠ Plot error: {e}")
+
+
+# ---------------------------------------------------------------------------
+# Orchestration
+# ---------------------------------------------------------------------------
+
+def main():
+    """Run the whole seed-selection pipeline.
+
+    Each stage is a self-contained function that reads and writes only the
+    :class:`RunContext`, so this orchestrator stays a flat, readable list of
+    steps (see the "Code layout" section of the module docstring).
+    """
+    args = parse_args()
+
+    # `--picker-cut` is a standalone mode: it reads the seed files already on
+    # disk and needs neither the config nor any network access.
+    if getattr(args, "picker_cut", False):
+        picker_cut_seeds(args)
+        return
+
+    if not args.config:
+        print("  ❌ a config JSON path is required (except with --picker-cut)")
+        sys.exit(2)
+
+    ctx = build_run_context(args)
+
+    # `--local` re-scores the seeds already on disk and never touches the network.
+    if args.local:
+        if getattr(args, "cut_seed", False):
+            print("  ⚠ --cut-seed acts on freshly downloaded/acquired records; "
+                  "it is ignored with --local")
+        run_local_mode(ctx)
+        return
+
+    search_esm(ctx)
+    selected, event_stations = select_records(ctx)
+
+    if args.dry_run:
+        print_dry_run(selected, event_stations)
+        return
+
+    acquire_waveforms(ctx, selected, event_stations)
+    if args.cut_seed:
+        cut_seeds(ctx)
+    select_pairs(ctx)
+    plot_magnitude_distance(ctx)
+    score_pairs(ctx)
+    save_outputs(ctx)
+    save_rot50_spectra(ctx)
+    write_selection_report(ctx)
+    write_spectra_pdf(ctx)
+
     if args.plot:
-        print("─" * 70)
-        print("── Generating comparison plot (RotD50)")
-        print("─" * 70)
-        try:
-            import matplotlib
-            matplotlib.use("Agg")
-            import matplotlib.pyplot as plt
-
-            fig, ax = plt.subplots(figsize=(12, 7))
-            ax.loglog(target_freq, target_amp_g, "k-", lw=3, label="GMPE Target (RotD50)")
-            # Circle markers at the 20 log‑spaced scoring frequencies
-            ax.loglog(score_freq,
-                      interpolate_to_target(target_freq, target_amp_g, score_freq),
-                      "ko", ms=4, label=f"Scoring pts ({len(score_freq)})")
-
-            top5 = best_pairs[:5]
-            colors = plt.cm.Set1(np.linspace(0, 1, len(top5) + 2))
-            for j, pair in enumerate(top5):
-                score_val = max(0, 100.0 - pair["rotd50_mape"])
-                lbl = (f"{pair['station']}  Score={score_val:.1f}  "
-                       f"(MSPE_amp={pair['rotd50_mape']:.2f}%)")
-                ax.loglog(target_freq, pair["rotd50_sa"], "--", lw=1.5,
-                          color=colors[j], label=lbl, rasterized=True)
-                # Amplitude-matched spectrum (dotted, lighter shade)
-                score_amp = max(0, 100.0 - pair.get("mspe_amp", 0))
-                ax.loglog(target_freq, pair["scaled_sa"], ":", lw=1.2,
-                          color=colors[j], alpha=0.8, rasterized=True,
-                          label=f"{pair['station']} α·RotD50  "
-                                f"Score$_{{amp}}$={score_amp:.1f}")
-
-            ax.set_xlabel("Frequency [Hz]")
-            ax.set_ylabel("SA [g]")
-            ax.set_title(f"RotD50 spectra vs GMPE target  —  {os.path.basename(args.config)}")
-            ax.grid(True, which="both", alpha=0.3)
-            ax.legend(fontsize=8, loc="lower left")
-
-            fig_dir = f"Figures{suffix}"
-            os.makedirs(fig_dir, exist_ok=True)
-            plot_path = os.path.join(fig_dir, f"seed_rotd50_comparison{suffix}.png")
-            fig.savefig(plot_path, dpi=150, bbox_inches="tight")
-            plt.close(fig)
-            print(f"  ✓ Plot: {plot_path}")
-        except ImportError:
-            print("  ⚠ matplotlib not available — skipping plot")
-        except Exception as e:
-            print(f"  ⚠ Plot error: {e}")
+        plot_comparison(ctx)
 
     # Cleanup
-    shutil.rmtree(tmp, ignore_errors=False)
+    shutil.rmtree(ctx.tmp, ignore_errors=False)
     print("\n" + "=" * 70)
     print("ALL DONE")
     print("=" * 70)

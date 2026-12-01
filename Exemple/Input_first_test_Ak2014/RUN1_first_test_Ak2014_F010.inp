@@ -15,7 +15,7 @@
 0                       \baseline cor flag (1=yes) (deactivated for model 7)
 1                       \scale factor
 ./Input_first_test_Ak2014/target_first_test_Ak2014.tgt
-./Input_first_test_Ak2014/file010_CRP_HNE.acc
+./Input_first_test_Ak2014/file010_AMGA_HNE.acc
 ./Output_first_test_Ak2014/RUN1_first_test_Ak2014_F010.acc
 ./Output_first_test_Ak2014/RUN1_first_test_Ak2014_F010.rsp
 ./Output_first_test_Ak2014/RUN1_first_test_Ak2014_F010.unm

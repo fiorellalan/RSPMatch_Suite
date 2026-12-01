@@ -3,7 +3,7 @@
 
 # Copyright (C) 2010-2022 Maria LANCIERI
 # Adapted from IM_Analysis_SpectralMatched.py using Visualize.py reading logic
-# Processes the last matched accelerogram (RUN4_SMS_F001.acc)
+# Processes the last matched accelerogram (RUN4_F001.acc)
 
 # This program is free software: you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by

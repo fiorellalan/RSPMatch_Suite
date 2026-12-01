@@ -1,0 +1,21 @@
+20                      \maximum no. of iterations
+0.05                    \tolerance for maximum mismatch (in fraction of target)
+1.0                     \convergence damping
+7                       \model (1, 6 or 7)
+1.25 0.25 1.0 4.0       \alpha model, a1, a2, f1, f2 (not used for models 1 or 7)
+2  0.                   \scale falg, scale period to PGA  (=0 no, =1 yes, =2 yes but once)
+1                       \interpolate to 1/dtFlag of the input time step
+1.0e-04                 \minimum eigenvalue
+30                      \group size
+50.0                    \max freq
+0.0 0.0 4               \fBand, nPole (deactivated for model 7)
+0                       \Mod PGA (1=yes) (deactivated for model 7)
+0  0.0                  \randomize target? (iSeed, ranFactor)
+1.0  33.                \freqMatch
+0                       \baseline cor flag (1=yes) (deactivated for model 7)
+1                       \scale factor
+./Input_first_test_Ak2014/target_first_test_Ak2014.tgt
+./Input_first_test_Ak2014/file028_AC11_HNE.acc
+./Output_first_test_Ak2014/RUN1_first_test_Ak2014_F028.acc
+./Output_first_test_Ak2014/RUN1_first_test_Ak2014_F028.rsp
+./Output_first_test_Ak2014/RUN1_first_test_Ak2014_F028.unm

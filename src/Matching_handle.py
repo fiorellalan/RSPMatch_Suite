@@ -4,25 +4,31 @@ Matching_handle.py
 Master workflow manager for spectral matching with rspm09.
 
 Usage:
-  python Matching_handle.py <config.json> [option] [-n N | --num-files N]
+  python Matching_handle.py <config.json> [option] [-n N | --all]
   python Matching_handle.py --help
 
 Options:
-  runfile    Generate RUN1–RUN4 _SMS_FXXX.inp files (default)
+  runfile    Generate RUN1–RUN4 _FXXX.inp files (default)
   batch      Generate Input_FXXX batch files for rspm09
   rspm       Launch rspm09 for all Input_FXXX batch files
   visualize  Launch Visualize.py for all Input_FXXX batch files
-  all        Generate SMS + batch, then run rspm09 + visualize per file
+  all        Generate RUN + batch, then run rspm09 + visualize per file
   help       Show this help message
 
-Global option:
+Global options:
   -n N, --num-files N
              Process only the first N accelerograms (F001…FN), overriding
              NUM_FILES of the config for every step (runfile, batch, rspm,
              visualize, all).
+  --all      Process every seed accelerogram (fileNNN_*.acc) present in
+             Input<SUFFIX>, whatever NUM_FILES says.  Same as -n all.
+
+Examples:
+  python Matching_handle.py configs/config_Essex_Conv_Bi17.json runfile --all
+  python Matching_handle.py configs/config_Essex_Conv_Bi17.json all --all
 
 Each RUN applies spectral matching with different parameters (iterations,
-scale factor, tolerance, frequency range). Files are written into Input_SMS/
+scale factor, tolerance, frequency range). Files are written into Input/
 and consumed by launch.sh or rspm09 directly.
 """
 
@@ -47,10 +53,27 @@ and consumed by launch.sh or rspm09 directly.
 import argparse
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
 import sys
+
+
+def num_files_arg(value: str):
+    """Parse -n/--num-files: a positive integer, or 'all'."""
+    v = value.strip().lower()
+    if v in ("all", "auto"):
+        return "all"
+    try:
+        n = int(v)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"invalid value '{value}': expected a positive integer or 'all'")
+    if n < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return n
+
 
 # ---------- configuration ----------
 parser = argparse.ArgumentParser(
@@ -61,9 +84,14 @@ parser.add_argument("config", nargs="?",
 parser.add_argument("option", nargs="?", default="runfile",
                     choices=["runfile", "batch", "rspm", "visualize", "all", "help"],
                     help="Workflow step to execute (default: runfile)")
-parser.add_argument("-n", "--num-files", type=int, default=None, metavar="N",
+parser.add_argument("-n", "--num-files", type=num_files_arg, default=None,
+                    metavar="N|all",
                     help="Number of accelerograms to process (overrides "
-                         "NUM_FILES of the config)")
+                         "NUM_FILES of the config); 'all' processes every "
+                         "seed found in Input<SUFFIX>")
+parser.add_argument("--all", dest="all_files", action="store_true",
+                    help="Process every seed accelerogram present in "
+                         "Input<SUFFIX> (same as -n all)")
 
 args = parser.parse_args()
 
@@ -109,16 +137,6 @@ def load_config(path: str = CONFIG_FILE) -> dict:
 
 # Load configuration
 CONFIG = load_config()
-NUM_FILES = CONFIG["NUM_FILES"]
-
-# Command line override: -n N / --num-files N
-if args.num_files is not None:
-    if args.num_files < 1:
-        print("❌ Error: --num-files must be a positive integer.")
-        sys.exit(1)
-    print(f"ℹ NUM_FILES = {args.num_files} (command line; config value is "
-          f"{CONFIG['NUM_FILES']})")
-    NUM_FILES = args.num_files
 
 # Derive input/output directories from the suffix (inside BASE_DIR)
 SUFFIX = CONFIG["SUFFIX"]
@@ -129,6 +147,70 @@ NUM_RUNS = CONFIG["NUM_RUNS"]
 RUN_CONFIG = CONFIG["RUN_CONFIG"]
 FIXED_HEADER = CONFIG["FIXED_HEADER"]
 TARGET_FILE = CONFIG.get("TARGET_FILE", f"target{SUFFIX}.tgt")
+
+_SEED_RE = re.compile(r"^file(\d+)")
+_seed_cache = None
+
+
+def seed_sort_key(name: str):
+    """Sort key: seeds by numeric file number, anything else last."""
+    m = _SEED_RE.match(name)
+    return (int(m.group(1)), name) if m else (10 ** 9, name)
+
+
+def list_seeds() -> list:
+    """Seed accelerograms (fileNNN_*.acc) available in INPUT_DIR.
+
+    Sorted by numeric file number, with duplicates of the same number
+    removed (first occurrence wins).  The result is cached because
+    make_footer() consults it once per RUN and per accelerogram.
+    """
+    global _seed_cache
+    if _seed_cache is not None:
+        return _seed_cache
+
+    seeds, seen = [], set()
+    if os.path.isdir(INPUT_DIR):
+        names = [f for f in os.listdir(INPUT_DIR)
+                 if f.startswith("file") and f.endswith(".acc")]
+        for name in sorted(names, key=seed_sort_key):
+            m = _SEED_RE.match(name)
+            num = int(m.group(1)) if m else None
+            if num in seen:
+                continue
+            seen.add(num)
+            seeds.append(name)
+
+    _seed_cache = seeds
+    return seeds
+
+
+# ---------- number of accelerograms ----------
+# Priority: --all / -n all  >  -n N  >  NUM_FILES of the config
+NUM_FILES = CONFIG["NUM_FILES"]
+
+if args.all_files and isinstance(args.num_files, int):
+    print("❌ Error: --all and --num-files N are mutually exclusive.")
+    sys.exit(1)
+
+if args.all_files or args.num_files == "all":
+    n_seeds = len(list_seeds())
+    if n_seeds == 0:
+        print(f"❌ Error: --all requested, but no seed accelerogram "
+              f"(file*.acc) found in '{INPUT_DIR}/'.")
+        sys.exit(1)
+    print(f"ℹ NUM_FILES = {n_seeds} (all seeds in '{INPUT_DIR}/'; "
+          f"config value is {CONFIG['NUM_FILES']})")
+    NUM_FILES = n_seeds
+elif isinstance(args.num_files, int):
+    print(f"ℹ NUM_FILES = {args.num_files} (command line; config value is "
+          f"{CONFIG['NUM_FILES']})")
+    NUM_FILES = args.num_files
+    n_seeds = len(list_seeds())
+    if n_seeds and NUM_FILES > n_seeds:
+        print(f"  ⚠ '{INPUT_DIR}/' holds only {n_seeds} seeds — "
+              f"F{n_seeds + 1:03d}…F{NUM_FILES:03d} will fall back to "
+              f"'fileNNN.acc' names.")
 
 
 # ---------- interpreter resolution ----------
@@ -212,11 +294,11 @@ def make_footer(run: int, fnum: int) -> str:
 
     Paths are resolved from INPUT_DIR and OUTPUT_DIR in the config.
 
-    For RUN1, the input acc comes from the Nth file*.acc found in INPUT_DIR
-    (sorted alphabetically, e.g. file001_SGV_HNN.acc → file064_XXX.acc).
+    For RUN1, the input acc comes from the Nth seed found in INPUT_DIR
+    (see list_seeds(): file*.acc sorted by number, one per file number).
 
     For RUNx (x>1), the input acc comes from the previous run's output:
-      OUTPUT_DIR/RUN{x-1}_SMS_F{xxx}.acc
+      OUTPUT_DIR/RUN{x-1}_F{xxx}.acc
     """
     cfg = RUN_CONFIG[run]
     lines = []
@@ -226,25 +308,9 @@ def make_footer(run: int, fnum: int) -> str:
 
     # input accelerogram: RUN1 uses Nth seed, RUNx>1 uses previous run output
     if run == 1:
-        # Scan INPUT_DIR for seed files, sort numerically by file number
-        import re
-        seed_files = [f for f in os.listdir(INPUT_DIR)
-                      if f.startswith("file") and f.endswith(".acc")]
-        def sort_key(name):
-            m = re.match(r"file(\d+)", name)
-            return int(m.group(1)) if m else 9999
-        seed_files.sort(key=sort_key)
-        # De-duplicate by keeping only the first occurrence of each number
-        seen = set()
-        unique_seeds = []
-        for f in seed_files:
-            m = re.match(r"file(\d+)", f)
-            num = int(m.group(1)) if m else 9999
-            if num not in seen:
-                seen.add(num)
-                unique_seeds.append(f)
-        if fnum <= len(unique_seeds):
-            lines.append(f"{INPUT_DIR}/{unique_seeds[fnum - 1]}")
+        seeds = list_seeds()
+        if fnum <= len(seeds):
+            lines.append(f"{INPUT_DIR}/{seeds[fnum - 1]}")
         else:
             # Fallback: try the simple name (fileXXX.acc)
             lines.append(f"{INPUT_DIR}/file{fnum:03d}.acc")
@@ -260,7 +326,7 @@ def make_footer(run: int, fnum: int) -> str:
 
 
 def generate_run():
-    """Generate all RUN1–RUN4 _SMS_FXXX.inp files in Input_SMS/."""
+    """Generate all RUN1–RUN4 _FXXX.inp files in Input/."""
     os.makedirs(INPUT_DIR, exist_ok=True)
     os.makedirs(OUTPUT_DIR, exist_ok=True)
 
@@ -286,8 +352,8 @@ def generate_batch_files():
 
     Each Input_FXXX file contains:
       <NUM_RUNS>
-      Input_SMS/RUN1_SMS_FXXX.inp
-      Input_SMS/RUN2_SMS_FXXX.inp
+      Input/RUN1_FXXX.inp
+      Input/RUN2_FXXX.inp
       ...
 
     These are the files consumed by rspm09 (see launch.sh).
